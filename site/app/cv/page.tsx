@@ -88,21 +88,27 @@ export default function CV() {
         </div>
       </section>
 
-      <p className="font-semibold">Education</p>
+      <p className="font-semibold">Professional Summary</p>
       <section className="flex flex-col gap-4">
         <p>
-          I'm self-taught. I started tinkering with computers when I installed Linux at 13 and never stopped. Did some
-          software engineering side gigs while I was learning to program until I started my own company at 17. I left my
-          company after scaling it for 3 years and now I'm making AI great for creatives at{" "}
+          I was co-founder and CTO of <span className="font-semibold">Melian</span>, an AI-powered shopping platform that
+          raised <span className="font-semibold">US$2.7M</span> in funding and made it to 300,000 MAU. I started the
+          company at 17y and quit when I was 21y because I got AGI pilled.
+          <br />
+          <br />I wanted to learn how to do ML research, and I joined{" "}
           <a
             href="https://www.krea.ai"
             target="_blank"
             rel="noopener noreferrer"
             className="font-semibold md:hover:text-primary-dark transition-colors"
           >
-            Krea
-          </a>
-          .
+            Krea.ai
+          </a>{" "}
+          as a research engineer, where I do data for training foundational models.
+          <br />
+          <br />
+          I'm extremely interested in safety and I've been working on Multi Agent Control recently, where we try to do
+          threat modelling on what happens when you have AI systems with hidden channels of communication.
         </p>
       </section>
 

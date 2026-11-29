@@ -4,7 +4,7 @@ import { usePathname } from "next/navigation";
 
 export default function ExportPdfButton() {
   const pathname = usePathname();
-  if (pathname !== "/cv") return null;
+  if (pathname !== "/cv" && pathname !== "/s/cv") return null;
 
   const handleClick = () => {
     const original = document.title;

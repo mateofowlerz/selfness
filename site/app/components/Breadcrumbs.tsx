@@ -42,6 +42,7 @@ export default function Breadcrumbs() {
           </Link>
         </li>
         {segments.map((segment, i) => {
+          if (i === 0 && segment === "s") return null;
           const href =
             isInvestigation && i === 0
               ? "/anthropic-cybersecurity-investigation"

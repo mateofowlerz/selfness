@@ -6,6 +6,7 @@ import AgeSuffix from "./components/AgeSuffix";
 import Breadcrumbs from "./components/Breadcrumbs";
 import ExportPdfButton from "./components/ExportPdfButton";
 import HeaderMark from "./components/HeaderMark";
+import HeaderTagline from "./components/HeaderTagline";
 import MiniPlayer from "./components/MiniPlayer";
 
 export const metadata: Metadata = {
@@ -37,17 +38,7 @@ export default function RootLayout({
                   <AgeSuffix />
                 </div>
               </Link>
-              <div className="text-base text-(--muted) leading-tight">
-                Making AI great for creatives at{" "}
-                <a
-                  href="https://www.krea.ai"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="backlink md:hover:text-primary-dark transition-colors"
-                >
-                  Krea
-                </a>
-              </div>
+              <HeaderTagline />
               <Breadcrumbs />
             </div>
             <HeaderMark />
