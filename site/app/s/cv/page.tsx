@@ -8,6 +8,22 @@ export const metadata: Metadata = {
 
 const built = [
   {
+    title: "Pretraining data mix at Krea",
+    items: [
+      <>
+        I built the <span className="font-semibold">data mix</span> for Krea's next model. To choose it, I trained small
+        diffusion models to measure how different mixes affected the model's capabilities.
+      </>,
+      <>
+        I built the <span className="font-semibold">captioner</span> that generates the image–text pairs for the model's
+        first pretraining stages.
+      </>,
+      <>
+        We scaled the data pipeline from 3B images to <span className="font-semibold">27B+</span>.
+      </>,
+    ],
+  },
+  {
     title: "Scraping and crawling Agent",
     items: [
       <>
@@ -15,6 +31,7 @@ const built = [
         off-the-shelf platforms. I solved it with a <span className="font-semibold">computer-use based agent</span> that
         saved the navigation/scraping selectors as it discovered the site.
       </>,
+      "I did the same at Krea, but at waaaaaaay higher scale.",
     ],
   },
   {
@@ -65,6 +82,20 @@ const press = [
   },
 ];
 
+function Bullets({ items }: { items: React.ReactNode[] }) {
+  return (
+    <ul className="flex flex-col gap-3">
+      {items.map((item, i) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: static list
+        <li key={i} className="flex gap-3">
+          <span className="text-(--muted) shrink-0">—</span>
+          <span>{item}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export default function CV() {
   return (
     <main className="flex flex-col gap-12">
@@ -94,43 +125,61 @@ export default function CV() {
       </section>
 
       <p className="font-semibold">Professional Summary</p>
-      <section className="flex flex-col gap-4">
-        <p>
-          I was the co-founder and CTO of <span className="font-semibold">Melian</span>, an AI-powered shopping platform
-          that raised <span className="font-semibold">US$2.7M</span> in funding and made it to 300,000 MAU. I started
-          the company at 17y and quit at 21y because I got AGI-pilled.
-          <br />
-          <br />I wanted to learn how to do ML research, so I joined{" "}
-          <a
-            href="https://www.krea.ai"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="font-semibold md:hover:text-primary-dark transition-colors"
-          >
-            Krea.ai
-          </a>{" "}
-          as a research engineer, where I worked on data for training foundation models: pretraining data for Krea's
-          next model and data for its editing capabilities.
-          <br />
-          <br />
-          In September, my timelines got shorter and I decided to leave Krea to transition full-time into AI safety.
-          Recently I've been working on multi-agent control, where we try to do threat modelling on what happens when
-          you have AI systems with hidden channels of communication.
-        </p>
-      </section>
+      <section className="flex flex-col gap-8">
+        <div className="flex flex-col gap-3">
+          <p>
+            I was the co-founder and CTO of <span className="font-semibold">Melian</span>, an AI-powered shopping
+            platform.
+          </p>
+          <Bullets
+            items={[
+              <>
+                We raised <span className="font-semibold">US$2.7M</span>.
+              </>,
+              <>
+                We made it to <span className="font-semibold">300,000 MAU</span>.
+              </>,
+              "I started the company when I was 17 and quit at 21.",
+              "I left because I got AGI-pilled.",
+            ]}
+          />
+        </div>
 
-      <p className="font-semibold">What I built</p>
-      <section className="flex flex-col gap-4">
-        <p>
-          At 17y I started <span className="font-semibold">Melian</span>, an AI-powered shopping platform. We gathered
-          all products from all online stores into a single place, so when you search, you don't have to open thousands
-          of tabs. It's like Pinterest for shopping.
-          <br />
-          <br />
-          By the end of 2024 we were the third-most-downloaded shopping app in Argentina, ahead of Amazon. We made it to
-          300,000 MAU. We've raised <span className="font-semibold">~US$2.7M</span> across two rounds, the latest led by
-          Hi Ventures with participation from Guillermo Rauch (CEO of Vercel).
-        </p>
+        <div className="flex flex-col gap-3">
+          <p>
+            I wanted to learn how to do ML research, so I joined{" "}
+            <a
+              href="https://www.krea.ai"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-semibold md:hover:text-primary-dark transition-colors"
+            >
+              Krea.ai
+            </a>{" "}
+            as a research engineer.
+          </p>
+          <Bullets
+            items={[
+              "I worked on data for training their foundation model.",
+              "Both for pretraining and for editing capabilities.",
+            ]}
+          />
+        </div>
+
+        <div className="flex flex-col gap-3">
+          <p className="font-semibold">
+            In September, my timelines got shorter and I decided to leave Krea to transition full-time into AI safety.
+          </p>
+          <Bullets
+            items={[
+              <>
+                I've been working on <span className="font-semibold">multi-agent control</span>.
+              </>,
+              "We do threat modelling on what happens when AI systems have hidden channels of communication.",
+              "We want to scale this to other capabilities that will emerge during the intelligence explosion.",
+            ]}
+          />
+        </div>
       </section>
 
       <p className="font-semibold">Technical achievements</p>
@@ -149,19 +198,6 @@ export default function CV() {
           </div>
         ))}
       </section>
-
-      <p>
-        I encourage you to go and try these by downloading{" "}
-        <a
-          href="https://melian.com"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="font-semibold md:hover:text-primary-dark transition-colors"
-        >
-          Melian
-        </a>{" "}
-        on the App Store
-      </p>
 
       <section className="flex flex-col gap-2">
         <p className="font-semibold">Press</p>
