@@ -1,5 +1,5 @@
 import { extract } from "./extract";
-import { markRead } from "./mark";
+import { type MarkResult, markRead } from "./mark";
 import { renderPdf } from "./render";
 import { uploadPdf } from "./upload";
 
@@ -7,7 +7,7 @@ export async function sendToRemarkable(url: string, { raw = false, dryRun = fals
   const doc = await extract(url, { raw });
   const pdf = doc.kind === "pdf" ? doc.pdf : await renderPdf(doc);
   const authors = doc.byline ? doc.byline.split(", ") : undefined;
-  let markedRead: string | undefined;
+  let markedRead: MarkResult | undefined;
   if (!dryRun) {
     await uploadPdf(doc.title, pdf, { title: doc.title, authors });
     markedRead = await markRead(doc);

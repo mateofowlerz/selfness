@@ -21,7 +21,8 @@ function findUrl(text: string) {
 }
 
 export async function POST(request: Request) {
-  if (!authorized(request)) return Response.json({ error: "unauthorized" }, { status: 401 });
+  if (!authorized(request))
+    return Response.json({ error: "unauthorized", message: "✗ Not sent: bad token" }, { status: 401 });
   const params = new URL(request.url).searchParams;
   const text = await request.text();
   let body: { url?: string; text?: string; raw?: boolean; preview?: boolean } = {};
@@ -32,7 +33,7 @@ export async function POST(request: Request) {
     body = { url: form.get("url") ?? undefined, text: decodeURIComponent(text) };
   }
   const url = findUrl(body.url ?? body.text ?? params.get("url") ?? "");
-  if (!url) return Response.json({ error: "no url" }, { status: 400 });
+  if (!url) return Response.json({ error: "no url", message: "✗ Not sent: no link found" }, { status: 400 });
   const raw = Boolean(body.raw) || params.has("raw");
   const preview = Boolean(body.preview) || params.has("preview");
   try {
@@ -41,15 +42,28 @@ export async function POST(request: Request) {
       return new Response(Buffer.from(result.pdf), {
         headers: { "content-type": "application/pdf", "content-disposition": `inline; filename="preview.pdf"` },
       });
+    const mark = result.markedRead;
+    const warning =
+      mark && mark.status !== "marked"
+        ? mark.status === "login expired"
+          ? `⚠️ ${mark.site} login expired, not marked read`
+          : `⚠️ Not marked read on ${mark.site} (${mark.status})`
+        : undefined;
+    const message = [`✓ ${result.title}`, mark?.status === "marked" ? `Marked read on ${mark.site}` : warning]
+      .filter(Boolean)
+      .join("\n");
     return Response.json({
       ok: true,
       title: result.title,
       byline: result.byline,
       kind: result.kind,
       bytes: result.bytes,
-      markedRead: result.markedRead,
+      markedRead: mark?.status,
+      warning,
+      message,
     });
   } catch (err) {
-    return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 502 });
+    const error = err instanceof Error ? err.message : String(err);
+    return Response.json({ ok: false, error, message: `✗ Not sent: ${error}` }, { status: 502 });
   }
 }
