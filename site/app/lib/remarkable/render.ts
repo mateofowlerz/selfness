@@ -4,7 +4,7 @@ const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 
 const CSS = `
 @page { size: 157mm 210mm; margin: 11mm 12mm 13mm 14mm; }
-html { font-family: "Literata", Georgia, serif; font-size: 11pt; line-height: 1.5; color: #000; -webkit-print-color-adjust: exact; }
+html { font-family: "Literata", "Noto Serif", "Noto Sans Math", "Noto Sans Symbols 2", "Noto Sans Symbols", Georgia, serif; font-size: 11pt; line-height: 1.5; color: #000; -webkit-print-color-adjust: exact; }
 body { margin: 0; hyphens: auto; text-rendering: optimizeLegibility; font-variant-ligatures: common-ligatures; }
 header { border-bottom: 1.5px solid #000; padding-bottom: 4mm; margin-bottom: 6mm; }
 header h1 { font-size: 19pt; line-height: 1.2; margin: 0 0 2.5mm; font-weight: 700; hyphens: manual; }
@@ -49,7 +49,7 @@ export function articleHtml(a: Article) {
     .join(" · ");
   return `<!doctype html><html><head><meta charset="utf-8"><title>${esc(a.title)}</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,700;1,7..72,400&family=Inter:wght@400;600&family=JetBrains+Mono&display=block">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,700;1,7..72,400&family=Inter:wght@400;600&family=JetBrains+Mono&family=Noto+Serif:ital,wght@0,400;0,700;1,400&family=Noto+Sans+Math&family=Noto+Sans+Symbols+2&family=Noto+Sans+Symbols&display=block">
 <style>${CSS}</style></head><body>
 <header><h1>${esc(a.title)}</h1><div class="meta">${meta}<br><a href="${esc(a.url)}">${esc(a.url)}</a></div></header>
 <main>${a.html}</main></body></html>`;
