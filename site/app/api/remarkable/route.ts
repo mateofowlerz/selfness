@@ -23,11 +23,14 @@ function findUrl(text: string) {
 export async function POST(request: Request) {
   if (!authorized(request)) return Response.json({ error: "unauthorized" }, { status: 401 });
   const params = new URL(request.url).searchParams;
+  const text = await request.text();
   let body: { url?: string; text?: string; raw?: boolean; preview?: boolean } = {};
-  const type = request.headers.get("content-type") ?? "";
-  if (type.includes("json")) body = await request.json().catch(() => ({}));
-  else if (type.includes("form")) body = Object.fromEntries((await request.formData()).entries()) as typeof body;
-  else body = { text: await request.text() };
+  try {
+    body = JSON.parse(text);
+  } catch {
+    const form = new URLSearchParams(text);
+    body = { url: form.get("url") ?? undefined, text: decodeURIComponent(text) };
+  }
   const url = findUrl(body.url ?? body.text ?? params.get("url") ?? "");
   if (!url) return Response.json({ error: "no url" }, { status: 400 });
   const raw = Boolean(body.raw) || params.has("raw");
