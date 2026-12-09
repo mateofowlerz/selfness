@@ -250,6 +250,36 @@ async function arxiv(id: string, raw: boolean): Promise<Extracted> {
   };
 }
 
+async function googleDoc(id: string): Promise<Article> {
+  const res = await get(`https://docs.google.com/document/d/${id}/export?format=html`);
+  if (!res.ok || new URL(res.url).hostname !== "docs.google.com")
+    throw new Error("Google Doc isn't shared by link (set General access → Anyone with the link)");
+  const { document } = parseHTML(await res.text());
+  const title = (document.querySelector("title")?.textContent ?? "").trim();
+  const body = document.querySelector("body") as unknown as Element;
+  for (const el of body.querySelectorAll("[class], [style]")) {
+    const cls = el.getAttribute("class") ?? "";
+    el.removeAttribute("style");
+    el.removeAttribute("class");
+    if (/\bsubtitle\b/.test(cls)) el.setAttribute("class", "subtitle");
+  }
+  for (const a of body.querySelectorAll('a[href^="https://www.google.com/url"]')) {
+    const target = new URL(a.getAttribute("href") ?? "").searchParams.get("q");
+    if (target) a.setAttribute("href", target);
+  }
+  const first = body.querySelector("h1, p.title");
+  const docTitle = first?.textContent?.trim() || title || "Google Doc";
+  if (first && first.textContent?.trim() === docTitle) first.remove();
+  absolutize(document, body, "https://docs.google.com/");
+  return {
+    kind: "html",
+    title: docTitle,
+    source: "Google Docs",
+    url: `https://docs.google.com/document/d/${id}`,
+    html: body.innerHTML,
+  };
+}
+
 async function generic(url: URL): Promise<Extracted> {
   const res = await get(url.href);
   if (!res.ok) throw new Error(`Fetch failed: ${res.status}`);
@@ -284,6 +314,9 @@ async function generic(url: URL): Promise<Extracted> {
 export async function extract(input: string, { raw = false } = {}): Promise<Extracted> {
   const url = new URL(input);
   if (!/^https?:$/.test(url.protocol)) throw new Error("Only http(s) URLs");
+  const gdoc =
+    url.hostname === "docs.google.com" ? url.pathname.match(/^\/document\/(?:u\/\d+\/)?d\/([\w-]{20,})/)?.[1] : null;
+  if (gdoc) return googleDoc(gdoc);
   const lw = lessWrongId(url);
   if (lw) return lessWrong(url, lw);
   const ax = arxivId(url);
