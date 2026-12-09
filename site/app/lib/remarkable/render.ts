@@ -1,0 +1,104 @@
+import type { Article } from "./extract";
+
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+const CSS = `
+@page { size: 157mm 210mm; margin: 11mm 12mm 13mm 14mm; }
+html { font-family: "Literata", Georgia, serif; font-size: 11pt; line-height: 1.5; color: #000; -webkit-print-color-adjust: exact; }
+body { margin: 0; hyphens: auto; text-rendering: optimizeLegibility; font-variant-ligatures: common-ligatures; }
+header { border-bottom: 1.5px solid #000; padding-bottom: 4mm; margin-bottom: 6mm; }
+header h1 { font-size: 19pt; line-height: 1.2; margin: 0 0 2.5mm; font-weight: 700; hyphens: manual; }
+header .meta { font-family: "Inter", sans-serif; font-size: 8.5pt; color: #333; }
+header .meta a { color: inherit; text-decoration: none; word-break: break-all; }
+.subtitle { font-size: 12.5pt; font-style: italic; color: #222; }
+p { margin: 0 0 0.7em; text-align: justify; orphans: 3; widows: 3; }
+h1, h2, h3, h4, h5, h6 { line-height: 1.25; break-after: avoid; margin: 1.3em 0 0.5em; hyphens: manual; }
+h1 { font-size: 16pt; } h2 { font-size: 14pt; } h3 { font-size: 12.5pt; } h4, h5, h6 { font-size: 11pt; }
+a { color: #000; text-decoration: underline; text-decoration-thickness: 0.5px; overflow-wrap: anywhere; }
+p:has(a[href^="http"]:not(:has(*))) { text-align: left; }
+img, video, canvas { max-width: 100%; height: auto; display: block; margin: 0 auto; break-inside: avoid; }
+figure { margin: 1em 0; break-inside: avoid; text-align: center; }
+figcaption, .image-caption, .ltx_caption { font-size: 9pt; color: #222; margin-top: 2mm; text-align: left; }
+blockquote { margin: 0.8em 0; padding-left: 4mm; border-left: 2px solid #000; font-style: italic; }
+pre, code { font-family: "JetBrains Mono", monospace; font-size: 8.5pt; }
+pre { white-space: pre-wrap; word-break: break-word; border: 1px solid #999; padding: 2.5mm; break-inside: avoid; }
+table { border-collapse: collapse; font-size: 8.5pt; margin: 1em auto; max-width: 100%; break-inside: avoid; }
+td, th { border: 1px solid #888; padding: 1mm 1.5mm; vertical-align: top; }
+.ltx_tabular td, .ltx_tabular th, .ltx_eqn_table td { border: none; }
+table.ltx_eqn_table { font-size: inherit; width: 100%; margin: 0.6em 0; }
+.ltx_eqn_eqno { text-align: right; font-size: 9pt; width: 8mm; }
+hr { border: none; border-top: 1px solid #000; margin: 1.5em 0; }
+ul, ol { padding-left: 6mm; } li { margin-bottom: 0.25em; }
+sup, sub { line-height: 0; }
+.katex { font-size: 1.05em; }
+.katex-display { overflow: hidden; margin: 0.8em 0; break-inside: avoid; }
+.footnotes, .footnote, .ltx_bibliography { font-size: 9pt; }
+.ltx_bibitem { margin-bottom: 0.4em; }
+.ltx_equation, .ltx_equationgroup { width: 100%; }
+.ltx_tag_equation { float: right; }
+.captioned-image-container { margin: 1em 0; }
+`;
+
+export function articleHtml(a: Article) {
+  const date = a.date
+    ? new Date(a.date).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })
+    : "";
+  const meta = [a.byline, date, a.source]
+    .filter((s): s is string => Boolean(s))
+    .map(esc)
+    .join(" · ");
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${esc(a.title)}</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,700;1,7..72,400&family=Inter:wght@400;600&family=JetBrains+Mono&display=block">
+<style>${CSS}</style></head><body>
+<header><h1>${esc(a.title)}</h1><div class="meta">${meta}<br><a href="${esc(a.url)}">${esc(a.url)}</a></div></header>
+<main>${a.html}</main></body></html>`;
+}
+
+async function launch() {
+  const puppeteer = (await import("puppeteer-core")).default;
+  if (process.env.VERCEL) {
+    const chromium = (await import("@sparticuz/chromium")).default;
+    return puppeteer.launch({ args: chromium.args, executablePath: await chromium.executablePath(), headless: true });
+  }
+  return puppeteer.launch({
+    executablePath: process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    headless: true,
+  });
+}
+
+export async function renderPdf(a: Article) {
+  const browser = await launch();
+  try {
+    const page = await browser.newPage();
+    await page.setUserAgent(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0 Safari/537.36",
+    );
+    await page.setContent(articleHtml(a), { waitUntil: "load", timeout: 45_000 }).catch(() => {});
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await Promise.all(
+        [...document.images].map((img) =>
+          img.complete
+            ? null
+            : new Promise((r) => {
+                img.onload = img.onerror = r;
+                setTimeout(r, 8000);
+              }),
+        ),
+      );
+      for (const img of [...document.images]) if (!img.naturalWidth) img.remove();
+    });
+    const pdf = await page.pdf({
+      preferCSSPageSize: true,
+      printBackground: true,
+      displayHeaderFooter: true,
+      headerTemplate: "<span></span>",
+      footerTemplate:
+        '<div style="width:100%;font-family:sans-serif;font-size:7pt;color:#555;text-align:center;padding-bottom:3mm"><span class="pageNumber"></span> / <span class="totalPages"></span></div>',
+    });
+    return new Uint8Array(pdf);
+  } finally {
+    await browser.close();
+  }
+}
