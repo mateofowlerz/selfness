@@ -3,9 +3,14 @@ import type { Article } from "./extract";
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 const CSS = `
-@page { size: 157mm 210mm; margin: 11mm 42mm 13mm 12mm; }
+@page { size: 157mm 210mm; margin: 11mm 10mm 13mm 12mm; }
+
+.sidenote { float: right; clear: right; width: 27mm; margin: 0.15em -32mm 0.5em 0; font-family: "Inter", sans-serif; font-size: 6.6pt; line-height: 1.3; color: #111; text-align: left; hyphens: auto; font-style: normal; font-weight: normal; }
+.sidenote p { margin: 0 0 0.3em; text-align: left; }
+.sidenote b { font-weight: 600; }
+.sidenote-ref { font-family: "Inter", sans-serif; font-size: 0.7em; font-weight: 600; }
 html { font-family: "Literata", "Noto Serif", "Noto Sans Math", "Noto Sans Symbols 2", "Noto Sans Symbols", Georgia, serif; font-size: 10.5pt; line-height: 1.45; color: #000; -webkit-print-color-adjust: exact; }
-body { margin: 0; hyphens: auto; text-rendering: optimizeLegibility; font-variant-ligatures: common-ligatures; }
+body { margin: 0 32mm 0 0; hyphens: auto; text-rendering: optimizeLegibility; font-variant-ligatures: common-ligatures; }
 header { border-bottom: 1.5px solid #000; padding-bottom: 4mm; margin-bottom: 6mm; }
 header h1 { font-size: 16pt; line-height: 1.2; margin: 0 0 2.5mm; font-weight: 700; hyphens: manual; }
 header .meta { font-family: "Inter", sans-serif; font-size: 8.5pt; color: #333; }

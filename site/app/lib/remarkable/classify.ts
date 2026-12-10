@@ -16,7 +16,12 @@ export const CATEGORIES = [
   },
   {
     folder: "Threat models & evidence of risk",
-    about: "concrete AI takeover or catastrophe scenarios, empirical evidence of AI risk, forecasts of AI progress",
+    about: "concrete AI takeover or catastrophe scenarios and empirical evidence of AI risk",
+  },
+  {
+    folder: "Strategy",
+    about:
+      "AI strategy, policy, geopolitics, forecasting AI progress, investing around AI, research and career prioritization",
   },
   {
     folder: "Rationality (Sequences)",

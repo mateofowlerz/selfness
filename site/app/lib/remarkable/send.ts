@@ -3,7 +3,7 @@ import { extract } from "./extract";
 import { type MarkResult, markRead } from "./mark";
 import { renderPdf } from "./render";
 import { findExisting, uploadPdf } from "./upload";
-import { widenPdf } from "./widen";
+import { hasNoteMargin, widenPdf } from "./widen";
 
 export async function sendToRemarkable(url: string, { raw = false, dryRun = false, force = false } = {}) {
   const doc = await extract(url, { raw });
@@ -19,7 +19,8 @@ export async function sendToRemarkable(url: string, { raw = false, dryRun = fals
         pdf: new Uint8Array(),
       };
   }
-  const pdf = doc.kind === "pdf" ? await widenPdf(doc.pdf) : await renderPdf(doc);
+  const pdf =
+    doc.kind === "pdf" ? ((await hasNoteMargin(doc.pdf)) ? doc.pdf : await widenPdf(doc.pdf)) : await renderPdf(doc);
   const authors = doc.byline ? doc.byline.split(", ") : undefined;
   let markedRead: MarkResult | undefined;
   let folder: string | null = null;

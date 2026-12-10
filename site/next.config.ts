@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  serverExternalPackages: ["@sparticuz/chromium", "puppeteer-core"],
+  serverExternalPackages: ["@sparticuz/chromium", "puppeteer-core", "pdfjs-dist"],
   allowedDevOrigins: ["127.0.0.1"],
   // Unlisted static videos in public/swan. Header only — no page, link, or sitemap entry.
   // Keep the files out of function traces so they stay on the static CDN (250 MB function limit).

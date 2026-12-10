@@ -31,3 +31,30 @@ export async function widenPdf(pdf: Uint8Array) {
   }
   return doc.save();
 }
+
+export async function hasNoteMargin(pdf: Uint8Array) {
+  try {
+    const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const doc = await getDocument({ data: new Uint8Array(pdf) }).promise;
+    const numbers = [...Array(doc.numPages).keys()].map((i) => i + 1);
+    const sample = (numbers.length > 1 ? numbers.slice(1) : numbers).slice(0, 6);
+    const ends: [number, number][] = [];
+    for (const n of sample) {
+      const page = await doc.getPage(n);
+      const width = page.getViewport({ scale: 1 }).width;
+      for (const item of (await page.getTextContent()).items as { str?: string; width: number; transform: number[] }[])
+        if (item.str?.trim()) ends.push([(item.transform[4] + item.width) / width, item.str.length]);
+    }
+    if (ends.length < 20) return false;
+    ends.sort((a, b) => a[0] - b[0]);
+    const total = ends.reduce((sum, [, n]) => sum + n, 0);
+    let seen = 0;
+    for (const [x, n] of ends) {
+      seen += n;
+      if (seen >= total * 0.75) return 1 - x >= 0.22;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}

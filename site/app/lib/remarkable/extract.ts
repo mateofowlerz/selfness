@@ -43,6 +43,37 @@ function tex(src: string, displayMode: boolean) {
 
 type Doc = ReturnType<typeof parseHTML>["document"];
 
+function sidenotes(document: Doc, root: Element) {
+  const bodies = new Map<string, Element>();
+  for (const li of root.querySelectorAll("li.footnote-item[id], ol.footnotes li[id]")) bodies.set(li.id, li);
+  for (const div of root.querySelectorAll("div.footnote")) {
+    const id = div.querySelector("a.footnote-number")?.getAttribute("id");
+    const content = div.querySelector(".footnote-content");
+    if (id && content) bodies.set(id, content);
+  }
+  let count = 0;
+  for (const a of root.querySelectorAll('sup a[href^="#fn"], a.footnote-anchor[href^="#footnote-"]')) {
+    const body = bodies.get((a.getAttribute("href") ?? "").slice(1));
+    if (!body) continue;
+    count++;
+    for (const back of body.querySelectorAll('a[href^="#fnref"], a.footnote-number')) back.remove();
+    const label = (a.textContent ?? "").replace(/[[\]\s]/g, "") || String(count);
+    const parts = [...body.childNodes].map((c) =>
+      (c as Element).tagName === "P" ? (c as Element).innerHTML : ((c as Element).outerHTML ?? c.textContent ?? ""),
+    );
+    const note = document.createElement("span");
+    note.setAttribute("class", "sidenote");
+    note.innerHTML = `<b>${label}</b> ${parts.join(" ").trim()}`;
+    const anchor = a.parentElement?.tagName === "SUP" ? a.parentElement : a;
+    const ref = document.createElement("sup");
+    ref.setAttribute("class", "sidenote-ref");
+    ref.textContent = label;
+    anchor.replaceWith(ref);
+    ref.after(note);
+  }
+  if (count) for (const el of root.querySelectorAll("ol.footnotes, ol.footnote-section, div.footnote")) el.remove();
+}
+
 function fragment(html: string) {
   const { document } = parseHTML(`<!doctype html><html><body><main>${html}</main></body></html>`);
   return { document, root: document.querySelector("main") as unknown as Element };
@@ -101,6 +132,7 @@ async function lessWrong(url: URL, id: string): Promise<Article> {
     mjx.replaceWith(span);
   }
   absolutize(document, root, `https://${host}/`);
+  sidenotes(document, root);
   const authors = [post.user?.displayName, ...(post.coauthors ?? []).map((c: { displayName: string }) => c.displayName)]
     .filter(Boolean)
     .join(", ");
@@ -161,6 +193,7 @@ function substackPost(post: SubstackPost | null, url: URL): Article | null {
     } catch {}
   }
   absolutize(document, root, url.origin);
+  sidenotes(document, root);
   return {
     kind: "html",
     title: post.title,
