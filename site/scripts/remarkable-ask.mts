@@ -17,12 +17,15 @@ const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Conte
 const PAGE_W = 1404;
 const PAGE_H = 1872;
 const HALF = PAGE_W / 2;
+const QUIET_MS = Number(process.env.QUIET_MS ?? 40_000);
+const QUESTION_WINDOW_MS = 20 * 60_000;
 
 const cfg = (f: string) => readFileSync(join(CFG, f), "utf8").trim();
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
 
 type Range = [number, number];
-type State = { docs: Record<string, { hash: string; seen: Record<string, string[]>; notes: Record<string, Range[]> }> };
+type DocState = { hash: string; seen: Record<string, string[]>; notes: Record<string, Range[]> };
+type State = { docs: Record<string, DocState> };
 const state: State = existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, "utf8")) : { docs: {} };
 const firstRun = !existsSync(STATE_FILE);
 const save = () => writeFileSync(STATE_FILE, JSON.stringify(state));
@@ -32,6 +35,11 @@ const authorUuid = cfg("author-uuid").toLowerCase();
 
 // biome-ignore lint/suspicious/noExplicitAny: rm6 blocks
 type Block = any;
+type Box = { x0: number; y0: number; x1: number; y1: number };
+type Word = Box & { text: string };
+
+const firstSeen = new Map<string, number>();
+const timers = new Map<string, NodeJS.Timeout>();
 
 function isGreen(color: number, rgba?: number) {
   if (rgba !== undefined && rgba !== 0) {
@@ -43,6 +51,9 @@ function isGreen(color: number, rgba?: number) {
   return color === 4 || color === 10;
 }
 
+const HIGHLIGHTER = [5, 18];
+const NOT_WRITING = [5, 18, 6, 8, 23];
+
 function isOurs(page: { blocks: Block[] }, b: Block) {
   const authors: Map<number, string> = page.blocks.find((x: Block) => x.type === "authorIds")?.authors ?? new Map();
   return authors.get(b.item.itemId.authorId)?.toLowerCase() === authorUuid;
@@ -51,34 +62,63 @@ function isOurs(page: { blocks: Block[] }, b: Block) {
 const pageIds = (content: Block): string[] =>
   content.pages ?? content.cPages?.pages?.filter((p: Block) => !p.deleted).map((p: Block) => p.id) ?? [];
 
-async function strokesToPng(strokes: Block[], file: string) {
-  const pts = strokes.flatMap((b) => b.item.value.points);
-  const xs = pts.map((p: Block) => p.x);
-  const ys = pts.map((p: Block) => p.y);
-  const [x0, y0] = [Math.min(...xs) - 20, Math.min(...ys) - 20];
-  const [w, h] = [Math.max(...xs) - x0 + 20, Math.max(...ys) - y0 + 20];
-  const lines = strokes
-    .map(
-      (b) =>
-        `<polyline fill="none" stroke="#000" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" points="${b.item.value.points.map((p: Block) => `${(p.x - x0).toFixed(1)},${(p.y - y0).toFixed(1)}`).join(" ")}"/>`,
-    )
-    .join("");
-  const browser = await puppeteer.launch({ executablePath: CHROME, headless: true });
-  try {
-    const page = await browser.newPage();
-    await page.setViewport({ width: Math.ceil(w), height: Math.ceil(h) });
-    await page.setContent(
-      `<body style="margin:0;background:#fff"><svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">${lines}</svg></body>`,
-    );
-    await page.screenshot({ path: file as `${string}.png` });
-  } finally {
-    await browser.close();
+function boxOf(b: Block): Box {
+  if (b.type === "sceneGlyphItem") {
+    const rs = b.item.value.rectangles;
+    return {
+      x0: Math.min(...rs.map((r: Block) => r.x)),
+      y0: Math.min(...rs.map((r: Block) => r.y)),
+      x1: Math.max(...rs.map((r: Block) => r.x + r.w)),
+      y1: Math.max(...rs.map((r: Block) => r.y + r.h)),
+    };
   }
+  const ps = b.item.value.points;
+  return {
+    x0: Math.min(...ps.map((p: Block) => p.x)),
+    y0: Math.min(...ps.map((p: Block) => p.y)),
+    x1: Math.max(...ps.map((p: Block) => p.x)),
+    y1: Math.max(...ps.map((p: Block) => p.y)),
+  };
 }
 
-type Word = { x0: number; y0: number; x1: number; y1: number; text: string };
+const union = (a: Box, b: Box): Box => ({
+  x0: Math.min(a.x0, b.x0),
+  y0: Math.min(a.y0, b.y0),
+  x1: Math.max(a.x1, b.x1),
+  y1: Math.max(a.y1, b.y1),
+});
 
-async function pdfPageInfo(pdfPath: string, pageNo: number) {
+function clusterByY<T>(items: T[], box: (t: T) => Box, gap: number) {
+  const sorted = [...items].sort((a, b) => box(a).y0 - box(b).y0);
+  const clusters: { items: T[]; box: Box }[] = [];
+  for (const it of sorted) {
+    const b = box(it);
+    const last = clusters[clusters.length - 1];
+    if (last && b.y0 <= last.box.y1 + gap) {
+      last.items.push(it);
+      last.box = union(last.box, b);
+    } else clusters.push({ items: [it], box: b });
+  }
+  return clusters;
+}
+
+function passages(glyphs: Block[]) {
+  const sorted = [...glyphs].sort((a, b) => (a.item.value.start ?? 0) - (b.item.value.start ?? 0));
+  const out: { text: string; box: Box }[] = [];
+  let end = Number.NEGATIVE_INFINITY;
+  for (const g of sorted) {
+    const v = g.item.value;
+    const last = out[out.length - 1];
+    if (last && v.start !== undefined && v.start <= end + 3) {
+      last.text += ` ${v.text}`;
+      last.box = union(last.box, boxOf(g));
+    } else out.push({ text: v.text, box: boxOf(g) });
+    end = Math.max(end, (v.start ?? 0) + v.length);
+  }
+  return out;
+}
+
+async function pdfWords(pdfPath: string, pageNo: number) {
   const out = join(pdfPath, `../bbox-${pageNo}.html`);
   await run("pdftotext", ["-f", String(pageNo), "-l", String(pageNo), "-bbox", pdfPath, out]);
   const html = readFileSync(out, "utf8");
@@ -94,93 +134,110 @@ async function pdfPageInfo(pdfPath: string, pageNo: number) {
     y1: Number(m[4]) * scale,
     text: m[5],
   }));
-  return { words };
+  return { words, pointWidth: pw };
+}
+
+async function pageImage(
+  dir: string,
+  pdfPath: string,
+  pageNo: number,
+  pointWidth: number,
+  highlights: Box[],
+  writing: Block[],
+  labels: { text: string; box: Box }[],
+  crop: Box,
+) {
+  const dpi = (PAGE_W / pointWidth) * 72;
+  await run("pdftoppm", [
+    "-f",
+    String(pageNo),
+    "-l",
+    String(pageNo),
+    "-r",
+    dpi.toFixed(2),
+    "-png",
+    "-singlefile",
+    pdfPath,
+    join(dir, "bg"),
+  ]);
+  const left = Math.min(-HALF, ...writing.map((b) => boxOf(b).x0 - 20));
+  const right = Math.max(HALF, ...writing.map((b) => boxOf(b).x1 + 20), ...labels.map((l) => l.box.x1 + 80));
+  const width = Math.ceil(right - left);
+  const svg = [
+    ...highlights.map(
+      (h) =>
+        `<rect x="${h.x0 - left}" y="${h.y0}" width="${h.x1 - h.x0}" height="${h.y1 - h.y0}" fill="rgba(80,200,80,0.35)"/>`,
+    ),
+    ...writing.map(
+      (b) =>
+        `<polyline fill="none" stroke="#1030c0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="${b.item.value.points.map((p: Block) => `${(p.x - left).toFixed(1)},${p.y.toFixed(1)}`).join(" ")}"/>`,
+    ),
+    ...labels.map(
+      (l) =>
+        `<rect x="${l.box.x0 - left - 6}" y="${l.box.y0 - 6}" width="${l.box.x1 - l.box.x0 + 12}" height="${l.box.y1 - l.box.y0 + 12}" fill="none" stroke="red" stroke-width="2"/><text x="${l.box.x1 - left + 10}" y="${l.box.y0 + 28}" font-size="30" font-family="sans-serif" font-weight="bold" fill="red">${l.text}</text>`,
+    ),
+  ].join("");
+  const html = `<body style="margin:0;background:#fff"><div style="position:relative;width:${width}px;height:${PAGE_H}px"><img src="bg.png" style="position:absolute;left:${-HALF - left}px;top:0;width:${PAGE_W}px"><svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${PAGE_H}" style="position:absolute;left:0;top:0">${svg}</svg></div></body>`;
+  writeFileSync(join(dir, "page.html"), html);
+  const browser = await puppeteer.launch({
+    executablePath: CHROME,
+    headless: true,
+    args: ["--allow-file-access-from-files"],
+  });
+  try {
+    const page = await browser.newPage();
+    await page.setViewport({ width, height: PAGE_H });
+    await page.goto(`file://${join(dir, "page.html")}`, { waitUntil: "load" });
+    const y0 = Math.max(0, crop.y0 - 160);
+    const y1 = Math.min(PAGE_H, crop.y1 + 160);
+    await page.screenshot({
+      path: join(dir, "page.png") as `${string}.png`,
+      clip: { x: 0, y: y0, width, height: y1 - y0 },
+    });
+  } finally {
+    await browser.close();
+  }
 }
 
 async function askClaude(dir: string, prompt: string) {
   const { stdout } = await run(
     CLAUDE,
     ["-p", "--model", "sonnet", "--allowedTools", "Read", "--output-format", "text", prompt],
-    { cwd: dir, timeout: 180_000, maxBuffer: 1 << 20, env: { ...process.env, ANTHROPIC_API_KEY: "" } },
+    { cwd: dir, timeout: 240_000, maxBuffer: 1 << 20, env: { ...process.env, ANTHROPIC_API_KEY: "" } },
   );
-  return stdout.trim().replace(/\*\*|__|`/g, "");
+  const json = stdout.match(/\{[\s\S]*\}/)?.[0];
+  if (!json) throw new Error(`no JSON in reply: ${stdout.slice(0, 200)}`);
+  const parsed = JSON.parse(json) as Record<string, string>;
+  for (const k of Object.keys(parsed))
+    parsed[k] = String(parsed[k])
+      .replace(/\*\*|__|`/g, "")
+      .trim();
+  return parsed;
 }
 
-function placeNote(words: Word[], anchorY: number, taken: Range[], text: string) {
+function noteColumn(words: Word[]) {
   const textRight = words.length ? Math.max(...words.filter((w) => w.x1 < HALF - 5).map((w) => w.x1)) : HALF - 360;
-  const marginX = textRight + 22;
-  const marginW = HALF - 14 - marginX;
-  let x: number;
-  let width: number;
-  let size: number;
-  if (marginW >= 230) {
-    x = marginX;
-    width = marginW;
-    size = 24;
-  } else {
-    x = -HALF + 60;
-    width = PAGE_W - 120;
-    size = 26;
-  }
-  const probe = stickyNote(text, { x, y: 0, width, size, pad: 16, penWidth: 9 });
-  let y = Math.max(12, Math.min(anchorY - 10, PAGE_H - probe.height - 12));
-  if (marginW < 230) {
-    const bottom = words.length ? Math.max(...words.map((w) => w.y1)) : 0;
-    y = Math.min(Math.max(bottom + 16, anchorY + 30), PAGE_H - probe.height - 12);
-  }
-  for (const [a, b] of [...taken].sort((p, q) => p[0] - q[0])) if (y < b + 12 && y + probe.height > a - 12) y = b + 12;
-  y = Math.min(y, PAGE_H - probe.height - 12);
-  return { ...stickyNote(text, { x, y, width, size, pad: 16, penWidth: 9 }), y };
+  const x = textRight + 22;
+  const width = HALF - 14 - x;
+  return width >= 230 ? { x, width, inMargin: true } : { x: -HALF + 60, width: PAGE_W - 120, inMargin: false };
 }
 
-async function answer(doc: Entry, pageId: string, pageNo: number, trigger: Block, handwriting: Block[]) {
-  const dir = mkdtempSync(join(tmpdir(), "rm-ask-"));
-  try {
-    const pdfPath = join(dir, "doc.pdf");
-    writeFileSync(pdfPath, await api.getPdf(doc));
-    await run("pdftotext", ["-layout", pdfPath, join(dir, "document.txt")]);
-    const { words } = await pdfPageInfo(pdfPath, pageNo);
-    let highlighted = "";
-    let anchorY = 0;
-    if (trigger.type === "sceneGlyphItem") {
-      highlighted = trigger.item.value.text;
-      anchorY = Math.min(...trigger.item.value.rectangles.map((r: Block) => r.y));
-    } else {
-      const ps = trigger.item.value.points;
-      const [ty0, ty1] = [Math.min(...ps.map((p: Block) => p.y)), Math.max(...ps.map((p: Block) => p.y))];
-      const [tx0, tx1] = [Math.min(...ps.map((p: Block) => p.x)), Math.max(...ps.map((p: Block) => p.x))];
-      highlighted = words
-        .filter((w) => w.y1 > ty0 - 10 && w.y0 < ty1 + 10 && w.x1 > tx0 && w.x0 < tx1)
-        .map((w) => w.text)
-        .join(" ");
-      anchorY = ty0;
-    }
-    const groups = new Map<string, Block[]>();
-    for (const b of handwriting) groups.set(crdtKey(b.parentId), [...(groups.get(crdtKey(b.parentId)) ?? []), b]);
-    const images: string[] = [];
-    for (const strokes of groups.values()) {
-      const file = join(dir, `question-${images.length + 1}.png`);
-      await strokesToPng(strokes, file);
-      images.push(file);
-    }
-    const prompt = [
-      `A reader is reading "${doc.visibleName}" on an e-ink tablet. The full text is in ./document.txt (read the parts you need).`,
-      `On page ${pageNo} they highlighted: "${highlighted}".`,
-      images.length
-        ? `They handwrote a question near it; read ${images.map((f) => `./${f.split("/").pop()}`).join(", ")}. Answer that question.`
-        : "They wrote no question: explain what the highlighted passage means in context.",
-      "Reply with ONLY the answer as plain text: no markdown, no preamble, at most 2 short sentences and 35 words. It will be drawn in a tiny margin note.",
-    ].join("\n");
-    log(`asking about "${highlighted.slice(0, 60)}" with ${images.length} handwriting image(s)`);
-    const reply = await askClaude(dir, prompt);
-    log(`answer: ${reply}`);
-    await writeNote(doc.id, pageId, words, anchorY, reply);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+function freeSlot(want: number, height: number, blocked: Range[]) {
+  const fits = (y: number) =>
+    y >= 12 && y + height <= PAGE_H - 12 && blocked.every(([a, b]) => y + height < a - 10 || y > b + 10);
+  const candidates = [want, ...blocked.flatMap(([a, b]) => [b + 12, a - height - 12])]
+    .map((y) => Math.max(12, Math.min(y, PAGE_H - height - 12)))
+    .sort((p, q) => Math.abs(p - want) - Math.abs(q - want));
+  return candidates.find(fits) ?? Math.max(12, Math.min(want, PAGE_H - height - 12));
 }
 
-async function writeNote(docId: string, pageId: string, words: Word[], anchorY: number, text: string) {
+async function writeNotes(
+  docId: string,
+  pageId: string,
+  words: Word[],
+  notes: { text: string; anchor: Box }[],
+  avoid: Box[],
+) {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       const doc = (await api.listItems(true)).find((i) => i.id === docId);
@@ -189,11 +246,23 @@ async function writeNote(docId: string, pageId: string, words: Word[], anchorY: 
       if (!page) return;
       const ed = new PageEditor(page, authorUuid);
       const docState = state.docs[docId];
-      const taken = docState.notes[pageId] ?? [];
-      const note = placeNote(words, anchorY, taken, text);
-      const ids = ed.addStrokes(note.strokes);
+      const col = noteColumn(words);
+      const blocked: Range[] = [
+        ...(docState.notes[pageId] ?? []),
+        ...avoid.filter((b) => b.x1 > col.x && b.x0 < col.x + col.width).map((b) => [b.y0, b.y1] as Range),
+      ];
+      const placed: Range[] = [];
+      const ids: ReturnType<PageEditor["addStrokes"]> = [];
+      for (const n of notes.sort((a, b) => a.anchor.y0 - b.anchor.y0)) {
+        const probe = stickyNote(n.text, { x: col.x, y: 0, width: col.width, size: 24, pad: 16, penWidth: 9 });
+        const want = col.inMargin ? n.anchor.y0 : n.anchor.y1 + 16;
+        const y = freeSlot(want, probe.height, [...blocked, ...placed]);
+        const note = stickyNote(n.text, { x: col.x, y, width: col.width, size: 24, pad: 16, penWidth: 9 });
+        ids.push(...ed.addStrokes(note.strokes));
+        placed.push([y, y + note.height]);
+      }
       const ref = await api.putRmPage(doc, pageId, ed.scene() as Block);
-      docState.notes[pageId] = [...taken, [note.y, note.y + note.height]];
+      docState.notes[pageId] = [...(docState.notes[pageId] ?? []), ...placed];
       docState.seen[pageId] = [...(docState.seen[pageId] ?? []), ...ids.map(crdtKey)];
       docState.hash = ref.hash;
       save();
@@ -205,43 +274,151 @@ async function writeNote(docId: string, pageId: string, words: Word[], anchorY: 
   }
 }
 
-async function processDoc(doc: Entry) {
+async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: Block[], writing: Block[]) {
+  const dir = mkdtempSync(join(tmpdir(), "rm-ask-"));
+  try {
+    const pdfPath = join(dir, "doc.pdf");
+    writeFileSync(pdfPath, await api.getPdf(doc));
+    await run("pdftotext", ["-layout", pdfPath, join(dir, "document.txt")]);
+    const { words, pointWidth } = await pdfWords(pdfPath, pageNo);
+
+    const glyphs = triggers.filter((b) => b.type === "sceneGlyphItem");
+    const strokeHighlights = triggers.filter((b) => b.type === "sceneLineItem");
+    const passageList = [
+      ...passages(glyphs),
+      ...strokeHighlights.map((s) => {
+        const box = boxOf(s);
+        const text = words
+          .filter((w) => w.y1 > box.y0 - 10 && w.y0 < box.y1 + 10 && w.x1 > box.x0 && w.x0 < box.x1)
+          .map((w) => w.text)
+          .join(" ");
+        return { text, box };
+      }),
+    ];
+    const highlightBoxes = [
+      ...glyphs.flatMap((g) =>
+        g.item.value.rectangles.map((r: Block) => ({ x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h })),
+      ),
+      ...strokeHighlights.map(boxOf),
+    ];
+    const hl = highlightBoxes.reduce(union);
+
+    const questions = clusterByY(writing, boxOf, 45)
+      .filter((c) => c.box.x1 - c.box.x0 > 25 || c.box.y1 - c.box.y0 > 25)
+      .filter((c) => c.box.y0 < hl.y1 + 220 && c.box.y1 > hl.y0 - 220)
+      .map((c, i) => ({ id: `Q${i + 1}`, box: c.box, strokes: c.items }));
+
+    let targets: { id: string; anchor: Box }[];
+    let task: string;
+    if (questions.length) {
+      targets = questions.map((q) => ({ id: q.id, anchor: q.box }));
+      task = [
+        "./page.png shows the part of the page they're working on: the PDF, their highlights in green, and their handwriting in blue.",
+        `Each handwritten question is boxed in red and labeled ${questions.map((q) => q.id).join(", ")}. Each one is about the highlighted passage next to it.`,
+        `Answer each question. Return ONLY a JSON object mapping each label to its answer, like {${questions.map((q) => `"${q.id}": "..."`).join(", ")}}.`,
+        "If a label isn't a question (e.g. a plain note), explain the highlighted passage next to it instead.",
+      ].join("\n");
+    } else {
+      targets = passageList.map((p, i) => ({ id: `H${i + 1}`, anchor: p.box }));
+      task = [
+        "They wrote no question, so explain each highlighted passage in context:",
+        ...passageList.map((p, i) => `H${i + 1}: "${p.text}"`),
+        `Return ONLY a JSON object mapping each label to its explanation, like {${targets.map((t) => `"${t.id}": "..."`).join(", ")}}.`,
+      ].join("\n");
+    }
+
+    const crop = [...questions.map((q) => q.box), hl].reduce(union);
+    await pageImage(
+      dir,
+      pdfPath,
+      pageNo,
+      pointWidth,
+      highlightBoxes,
+      writing,
+      questions.map((q) => ({ text: q.id, box: q.box })),
+      crop,
+    );
+
+    const prompt = [
+      `A reader is reading "${doc.visibleName}" on an e-ink tablet. The full text is in ./document.txt (read what you need). This is page ${pageNo}.`,
+      task,
+      "Each answer goes in a tiny margin note: exactly ONE plain sentence of at most 20 words. Follow any style the reader asks for (e.g. explain like I'm 5). No markdown, no preamble, no restating the question.",
+    ].join("\n");
+    log(`p${pageNo}: ${targets.length} target(s) [${targets.map((t) => t.id).join(", ")}]`);
+    const replies = await askClaude(dir, prompt);
+    const notes = targets.filter((t) => replies[t.id]).map((t) => ({ text: replies[t.id], anchor: t.anchor }));
+    for (const n of notes) log(`  ${Math.round(n.anchor.y0)}: ${n.text}`);
+    if (process.env.DRY) {
+      writeFileSync(process.env.DRY, readFileSync(join(dir, "page.png")));
+      return;
+    }
+    await writeNotes(
+      doc.id,
+      pageId,
+      words,
+      notes,
+      questions.map((q) => q.box),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function processDoc(doc: Entry, commit: boolean) {
   if (!state.docs[doc.id]) state.docs[doc.id] = { hash: "", seen: {}, notes: {} };
   const docState = state.docs[doc.id];
-  const content = await api.getContent(doc);
-  const ids = pageIds(content);
-  const pages = await api.getRmPages(doc);
-  const jobs: [string, number, Block, Block[]][] = [];
-  for (const [pageId, page] of pages as Map<string, Block>) {
+  const ids = pageIds(await api.getContent(doc));
+  const pages = (await api.getRmPages(doc)) as Map<string, Block>;
+  const now = Date.now();
+  const jobs: [string, number, Block[], Block[]][] = [];
+  let pending = false;
+  for (const [pageId, page] of pages) {
     const seen = new Set(docState.seen[pageId] ?? []);
     const items = page.blocks.filter(
       (b: Block) => (b.type === "sceneLineItem" || b.type === "sceneGlyphItem") && b.item.value,
     );
     const fresh = items.filter((b: Block) => !seen.has(crdtKey(b.item.itemId)) && !isOurs(page, b));
-    docState.seen[pageId] = items.map((b: Block) => crdtKey(b.item.itemId));
-    if (firstRun) continue;
-    const triggers = fresh.filter((b: Block) =>
-      b.type === "sceneGlyphItem"
-        ? isGreen(b.item.value.color, b.item.value.colorRgba)
-        : [5, 18].includes(b.item.value.tool) && isGreen(b.item.value.color, b.item.value.colorRgba),
-    );
-    for (const b of fresh.filter((b: Block) => b.type === "sceneGlyphItem" || [5, 18].includes(b.item.value.tool)))
-      log(
-        `new highlight p${ids.indexOf(pageId) + 1}: ${b.type} color=${b.item.value.color} rgba=${b.item.value.colorRgba?.toString(16)} ${b.item.value.text ? `"${b.item.value.text.slice(0, 40)}"` : ""}`,
+    for (const b of fresh)
+      if (!firstSeen.has(`${pageId}/${crdtKey(b.item.itemId)}`))
+        firstSeen.set(`${pageId}/${crdtKey(b.item.itemId)}`, now);
+    const triggers = firstRun
+      ? []
+      : fresh.filter(
+          (b: Block) =>
+            (b.type === "sceneGlyphItem" || HIGHLIGHTER.includes(b.item.value.tool)) &&
+            isGreen(b.item.value.color, b.item.value.colorRgba),
+        );
+    if (!triggers.length) {
+      const stale = fresh.filter(
+        (b: Block) => now - (firstSeen.get(`${pageId}/${crdtKey(b.item.itemId)}`) ?? now) > QUESTION_WINDOW_MS,
       );
-    if (!triggers.length) continue;
-    const handwriting = fresh.filter(
-      (b: Block) => b.type === "sceneLineItem" && ![5, 18, 6, 8, 23].includes(b.item.value.tool),
-    );
-    triggers.forEach((t: Block, i: number) => {
-      jobs.push([pageId, ids.indexOf(pageId) + 1, t, i === 0 ? handwriting : []]);
-    });
+      if (stale.length) docState.seen[pageId] = [...seen, ...stale.map((b: Block) => crdtKey(b.item.itemId))];
+      if (firstRun) docState.seen[pageId] = items.map((b: Block) => crdtKey(b.item.itemId));
+      continue;
+    }
+    pending = true;
+    if (!commit) continue;
+    const writing = fresh.filter((b: Block) => b.type === "sceneLineItem" && !NOT_WRITING.includes(b.item.value.tool));
+    jobs.push([pageId, ids.indexOf(pageId) + 1, triggers, writing]);
+    docState.seen[pageId] = items.map((b: Block) => crdtKey(b.item.itemId));
   }
-  docState.hash = doc.hash;
+  if (!pending || commit) docState.hash = doc.hash;
   save();
-  for (const [pageId, pageNo, trigger, handwriting] of jobs) {
+  if (pending && !commit) {
+    clearTimeout(timers.get(doc.id));
+    log(`"${doc.visibleName}": new green highlight, waiting ${QUIET_MS / 1000}s for you to finish`);
+    timers.set(
+      doc.id,
+      setTimeout(async () => {
+        timers.delete(doc.id);
+        const latest = (await api.listItems(true)).find((i) => i.id === doc.id);
+        if (latest) await processDoc(latest, true).catch((e) => log("process error", e?.message ?? e));
+      }, QUIET_MS),
+    );
+  }
+  for (const [pageId, pageNo, triggers, writing] of jobs) {
     try {
-      await answer(doc, pageId, pageNo, trigger, handwriting);
+      await answerPage(doc, pageId, pageNo, triggers, writing);
     } catch (err) {
       log(`failed on "${doc.visibleName}" p${pageNo}:`, err instanceof Error ? err.message : err);
     }
@@ -262,7 +439,7 @@ async function scan() {
       for (const doc of items) {
         if (doc.type !== "DocumentType" || doc.fileType !== "pdf" || doc.parent === "trash") continue;
         if (state.docs[doc.id]?.hash === doc.hash) continue;
-        await processDoc(doc).catch((err) => log(`scan error on "${doc.visibleName}":`, err?.message ?? err));
+        await processDoc(doc, false).catch((err) => log(`scan error on "${doc.visibleName}":`, err?.message ?? err));
       }
     } while (again);
   })().finally(() => {
@@ -271,8 +448,27 @@ async function scan() {
   return scanning;
 }
 
+if (process.argv[2] === "test") {
+  const doc = (await api.listItems(true)).find((i) => i.id === process.argv[3]) as Entry;
+  const ids = pageIds(await api.getContent(doc));
+  const pageNo = Number(process.argv[4]);
+  const page = (await api.getRmPage(doc, ids[pageNo - 1])) as Block;
+  const items = page.blocks.filter(
+    (b: Block) => (b.type === "sceneLineItem" || b.type === "sceneGlyphItem") && b.item.value && !isOurs(page, b),
+  );
+  const triggers = items.filter(
+    (b: Block) =>
+      (b.type === "sceneGlyphItem" || HIGHLIGHTER.includes(b.item.value.tool)) &&
+      isGreen(b.item.value.color, b.item.value.colorRgba),
+  );
+  const writing = items.filter(
+    (b: Block) => b.type === "sceneLineItem" && !NOT_WRITING.includes(b.item.value.tool) && b.item.value.tool !== 13,
+  );
+  await answerPage(doc, ids[pageNo - 1], pageNo, triggers, writing);
+  process.exit(0);
+}
 await scan();
-if (firstRun) log("baseline recorded; watching for green highlights");
+log(firstRun ? "baseline recorded; watching for green highlights" : "watching for green highlights");
 setInterval(() => scan().catch((e) => log("poll error", e?.message ?? e)), 120_000);
 for (;;) {
   try {
