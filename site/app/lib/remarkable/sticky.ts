@@ -81,14 +81,14 @@ export function stickyNote(text: string, { x, y, width, size = 30, pad = 22, pen
   const lineHeight = size * 1.3;
   const lines = wrap(text, size, width - pad * 2);
   const height = pad * 2 + lines.length * lineHeight - (lineHeight - size);
-  const fillWidth = 300;
-  const edge = 16;
+  const fillWidth = 240;
+  const edge = 10;
   const bandCount = Math.max(2, Math.ceil((height - edge * 2) / 26) + 1);
   const bands = Array.from({ length: bandCount }, (_, i) => y + edge + ((height - edge * 2) * i) / (bandCount - 1));
   const strokes: Stroke[] = [];
   for (const by of bands)
     strokes.push({
-      tool: TOOLS.fineliner,
+      tool: TOOLS.highlighter,
       color: COLORS.yellow,
       width: fillWidth,
       points: [

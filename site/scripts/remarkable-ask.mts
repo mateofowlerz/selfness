@@ -39,6 +39,10 @@ type Box = { x0: number; y0: number; x1: number; y1: number };
 type Word = Box & { text: string };
 
 const firstSeen = new Map<string, number>();
+const POKE_MS = Number(process.env.POKE_MS ?? 10_000);
+const ACTIVE_MS = 30 * 60_000;
+const activity = new Map<string, { at: number; pageId?: string }>();
+const pokePages = new Map<string, string>();
 const timers = new Map<string, NodeJS.Timeout>();
 
 function isGreen(color: number, rgba?: number) {
@@ -449,6 +453,7 @@ async function processDoc(doc: Entry, commit: boolean) {
       (b: Block) => (b.type === "sceneLineItem" || b.type === "sceneGlyphItem") && b.item.value,
     );
     const fresh = items.filter((b: Block) => !seen.has(crdtKey(b.item.itemId)) && !isOurs(page, b));
+    if (fresh.length && !firstRun) activity.set(doc.id, { at: now, pageId });
     for (const b of fresh)
       if (!firstSeen.has(`${pageId}/${crdtKey(b.item.itemId)}`))
         firstSeen.set(`${pageId}/${crdtKey(b.item.itemId)}`, now);
@@ -504,6 +509,68 @@ async function processDoc(doc: Entry, commit: boolean) {
     }
   }
 }
+
+async function poke() {
+  const now = Date.now();
+  const items = await api.listItems();
+  const docs = items.filter(
+    (i): i is Extract<Entry, { type: "DocumentType" }> =>
+      i.type === "DocumentType" && i.fileType === "pdf" && i.parent !== "trash",
+  );
+  const recent = [...docs].sort((a, b) => Number(b.lastOpened ?? 0) - Number(a.lastOpened ?? 0))[0];
+  const targets = new Set([...activity].filter(([, a]) => now - a.at < ACTIVE_MS).map(([id]) => id));
+  if (!targets.size && recent && now - Number(recent.lastOpened ?? 0) < 3 * 60 * 60_000) targets.add(recent.id);
+  for (const id of targets) {
+    const doc = docs.find((d) => d.id === id);
+    if (!doc) continue;
+    let pageId = activity.get(id)?.pageId ?? pokePages.get(id);
+    if (!pageId) {
+      const ids = pageIds(await api.getContent(doc));
+      for (const candidate of ids) {
+        if (await api.getRmPage(doc, candidate)) {
+          pageId = candidate;
+          break;
+        }
+      }
+      if (pageId) pokePages.set(id, pageId);
+    }
+    const page = pageId ? ((await api.getRmPage(doc, pageId)) as Block) : undefined;
+    if (!page || !pageId) continue;
+    const ed = new PageEditor(page, authorUuid);
+    const dot = ed.addLine({
+      tool: 17,
+      color: 0,
+      thicknessScale: 1,
+      startingLength: 0,
+      points: [
+        { x: 0, y: 0, speed: 0, width: 1, direction: 0, pressure: 0 },
+        { x: 1, y: 0, speed: 0, width: 1, direction: 0, pressure: 0 },
+      ],
+    });
+    ed.deleteLines((b: Block) => crdtKey(b.item.itemId) === crdtKey(dot));
+    const ref = await api.putRmPage(doc, pageId, ed.scene() as Block);
+    const st = state.docs[id];
+    if (st && st.hash === doc.hash) {
+      st.hash = ref.hash;
+      st.seen[pageId] = [...(st.seen[pageId] ?? []), crdtKey(dot)];
+      save();
+    }
+  }
+}
+
+let poking = false;
+setInterval(async () => {
+  if (poking || scanning) return;
+  poking = true;
+  try {
+    await poke();
+  } catch (e) {
+    if (!(e instanceof GenerationError || e instanceof HashNotFoundError))
+      log("poke error", (e as Error)?.message ?? e);
+  } finally {
+    poking = false;
+  }
+}, POKE_MS);
 
 let scanning: Promise<void> | null = null;
 let again = false;
