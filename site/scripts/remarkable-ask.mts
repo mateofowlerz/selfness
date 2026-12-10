@@ -57,6 +57,8 @@ type Word = Box & { text: string };
 const firstSeen = new Map<string, number>();
 const POKE_MS = Number(process.env.POKE_MS ?? 10_000);
 const ACTIVE_MS = 30 * 60_000;
+const IDLE_POKE_MS = 60_000;
+let lastIdlePoke = 0;
 const activity = new Map<string, { at: number; pageId?: string }>();
 const pokePages = new Map<string, string>();
 const timers = new Map<string, NodeJS.Timeout>();
@@ -520,14 +522,16 @@ async function processDoc(doc: Entry, commit: boolean) {
 
 async function poke() {
   const now = Date.now();
-  const items = await api.listItems();
+  const items = await api.listItems(true);
   const docs = items.filter(
     (i): i is Extract<Entry, { type: "DocumentType" }> =>
       i.type === "DocumentType" && i.fileType === "pdf" && i.parent !== "trash",
   );
-  const recent = [...docs].sort((a, b) => Number(b.lastOpened ?? 0) - Number(a.lastOpened ?? 0))[0];
-  const targets = new Set([...activity].filter(([, a]) => now - a.at < ACTIVE_MS).map(([id]) => id));
-  if (!targets.size && recent && now - Number(recent.lastOpened ?? 0) < 3 * 60 * 60_000) targets.add(recent.id);
+  const active = [...activity].filter(([, a]) => now - a.at < ACTIVE_MS).map(([id]) => id);
+  if (!active.length && now - lastIdlePoke < IDLE_POKE_MS) return;
+  if (!active.length) lastIdlePoke = now;
+  const recent = [...docs].sort((a, b) => Number(b.lastModified ?? 0) - Number(a.lastModified ?? 0))[0];
+  const targets = new Set(active.length ? active : recent ? [recent.id] : []);
   for (const id of targets) {
     const doc = docs.find((d) => d.id === id);
     if (!doc) continue;
