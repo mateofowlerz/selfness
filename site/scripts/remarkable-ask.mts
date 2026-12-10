@@ -319,11 +319,31 @@ async function askClaude(dir: string, prompt: string) {
   return parsed;
 }
 
+function mainTextRight(words: Word[]) {
+  if (!words.length) return HALF - 360;
+  const covered = new Uint8Array(PAGE_W);
+  for (const w of words)
+    for (let x = Math.max(0, Math.floor(w.x0 + HALF)); x < Math.min(PAGE_W, Math.ceil(w.x1 + HALF)); x++)
+      covered[x] = 1;
+  for (let x = HALF; x < PAGE_W; x++) {
+    if (covered[x]) continue;
+    let end = x;
+    while (end < PAGE_W && !covered[end]) end++;
+    if (end - x >= 20) return x - HALF;
+    x = end;
+  }
+  return HALF - 5;
+}
+
 function noteColumn(words: Word[]) {
-  const textRight = words.length ? Math.max(...words.filter((w) => w.x1 < HALF - 5).map((w) => w.x1)) : HALF - 360;
-  const x = textRight + 22;
+  const x = mainTextRight(words) + 22;
   const width = HALF - 14 - x;
   return width >= 230 ? { x, width, inMargin: true } : { x: -HALF + 60, width: PAGE_W - 120, inMargin: false };
+}
+
+function marginText(words: Word[]) {
+  const right = mainTextRight(words);
+  return words.filter((w) => w.x0 > right + 10).map(({ x0, y0, x1, y1 }) => ({ x0, y0: y0 - 6, x1, y1: y1 + 6 }));
 }
 
 function freeSlot(want: number, height: number, blocked: Range[]) {
@@ -476,13 +496,7 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
       ...(answered.answered ?? {}),
       [pageId]: [...(answered.answered?.[pageId] ?? []), ...highlightBoxes],
     };
-    await writeNotes(
-      doc.id,
-      pageId,
-      words,
-      notes,
-      questions.map((q) => q.box),
-    );
+    await writeNotes(doc.id, pageId, words, notes, [...questions.map((q) => q.box), ...marginText(words)]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
