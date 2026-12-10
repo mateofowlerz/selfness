@@ -649,7 +649,7 @@ setInterval(async () => {
   if (poking || scanning) return;
   poking = true;
   try {
-    await poke();
+    await withTimeout(poke(), 120_000, "poke");
   } catch (e) {
     if (isAuthError(e)) await onError("poke", e);
     else if (!(e instanceof GenerationError || e instanceof HashNotFoundError))
@@ -659,6 +659,19 @@ setInterval(async () => {
   }
 }, POKE_MS);
 
+const withTimeout = <T,>(p: Promise<T>, ms: number, what: string) =>
+  Promise.race([
+    p,
+    new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`${what} timed out after ${ms / 1000}s`)), ms)),
+  ]);
+let lastScanOk = Date.now();
+setInterval(() => {
+  if (Date.now() - lastScanOk > 15 * 60_000) {
+    log("FATAL watchdog: no successful scan for 15 minutes, restarting");
+    process.exit(1);
+  }
+}, 60_000);
+
 let scanning: Promise<void> | null = null;
 let again = false;
 async function scan() {
@@ -666,18 +679,28 @@ async function scan() {
     again = true;
     return scanning;
   }
-  scanning = (async () => {
-    do {
-      again = false;
-      const items = await api.listItems(true);
-      for (const doc of items) {
-        if (doc.type !== "DocumentType" || doc.fileType !== "pdf" || doc.parent === "trash" || !inLane(doc.visibleName))
-          continue;
-        if (state.docs[doc.id]?.hash === doc.hash) continue;
-        await processDoc(doc, false).catch((err) => onError(`scan "${doc.visibleName}"`, err));
-      }
-    } while (again);
-  })().finally(() => {
+  scanning = withTimeout(
+    (async () => {
+      do {
+        again = false;
+        const items = await api.listItems(true);
+        for (const doc of items) {
+          if (
+            doc.type !== "DocumentType" ||
+            doc.fileType !== "pdf" ||
+            doc.parent === "trash" ||
+            !inLane(doc.visibleName)
+          )
+            continue;
+          if (state.docs[doc.id]?.hash === doc.hash) continue;
+          await processDoc(doc, false).catch((err) => onError(`scan "${doc.visibleName}"`, err));
+        }
+      } while (again);
+      lastScanOk = Date.now();
+    })(),
+    180_000,
+    "scan",
+  ).finally(() => {
     scanning = null;
   });
   return scanning;
