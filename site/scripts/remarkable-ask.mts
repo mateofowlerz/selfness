@@ -60,6 +60,7 @@ const ACTIVE_MS = 30 * 60_000;
 const activity = new Map<string, { at: number; pageId?: string }>();
 const pokePages = new Map<string, string>();
 const timers = new Map<string, NodeJS.Timeout>();
+const pendingKeys = new Map<string, string>();
 
 function isGreen(color: number, rgba?: number) {
   if (rgba !== undefined && rgba !== 0) {
@@ -449,6 +450,7 @@ async function processDoc(doc: Entry, commit: boolean) {
   const jobs: [string, number, Block[], Block[]][] = [];
   let pending = false;
   let sendNow = false;
+  const pendingItems: string[] = [];
   for (const [pageId, page] of pages) {
     const seen = new Set(docState.seen[pageId] ?? []);
     const items = page.blocks.filter(
@@ -477,6 +479,7 @@ async function processDoc(doc: Entry, commit: boolean) {
     }
     pending = true;
     if (sendMarks.length) sendNow = true;
+    for (const b of fresh) pendingItems.push(`${pageId}/${crdtKey(b.item.itemId)}`);
     if (!commit) continue;
     const writing = fresh.filter(
       (b: Block) => b.type === "sceneLineItem" && !NOT_WRITING.includes(b.item.value.tool) && !isSendMark(b),
@@ -487,6 +490,9 @@ async function processDoc(doc: Entry, commit: boolean) {
   if (!pending || commit) docState.hash = doc.hash;
   save();
   if (pending && !commit) {
+    const key = pendingItems.sort().join(",");
+    if (!sendNow && timers.has(doc.id) && pendingKeys.get(doc.id) === key) return;
+    pendingKeys.set(doc.id, key);
     clearTimeout(timers.get(doc.id));
     timers.delete(doc.id);
     if (sendNow) {
