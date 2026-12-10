@@ -40,6 +40,7 @@ export async function sendToRemarkable(url: string, { raw = false, dryRun = fals
     byline: doc.byline,
     kind: doc.kind,
     duplicate: null,
+    folder,
     bytes: pdf.byteLength,
     pdf,
     markedRead,
