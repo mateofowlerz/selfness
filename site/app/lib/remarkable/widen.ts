@@ -34,6 +34,8 @@ export async function widenPdf(pdf: Uint8Array) {
 
 export async function hasNoteMargin(pdf: Uint8Array) {
   try {
+    const worker = await import("pdfjs-dist/legacy/build/pdf.worker.mjs");
+    (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker = worker;
     const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
     const doc = await getDocument({ data: new Uint8Array(pdf) }).promise;
     const numbers = [...Array(doc.numPages).keys()].map((i) => i + 1);
