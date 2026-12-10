@@ -1,12 +1,38 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Resvg } from "@resvg/resvg-js";
 import { crdtKey, type Entry, GenerationError, HashNotFoundError, remarkable } from "rmapi-js";
+import {
+  type Block,
+  type Box,
+  boxOf,
+  type Column,
+  findQuestions,
+  freeSlot,
+  HALF,
+  highlightBoxes,
+  isHighlight,
+  isSendMark,
+  isThrottle,
+  isWriting,
+  marginText,
+  nextBackoff,
+  noteColumn,
+  PAGE_H,
+  PAGE_W,
+  parseBboxHtml,
+  passages,
+  type Range,
+  reasonOf,
+  union,
+  visibleItems,
+} from "../app/lib/remarkable/detect";
 import { PageEditor } from "../app/lib/remarkable/editor";
 import { stickyNote } from "../app/lib/remarkable/sticky";
 
@@ -15,23 +41,22 @@ const HOME = process.env.HOME as string;
 const CFG = process.env.RM_CONFIG_DIR ?? join(HOME, ".config/rmsend");
 const STATE_FILE = process.env.RM_STATE_FILE ?? join(CFG, "ask-state.json");
 const CLAUDE = process.env.CLAUDE_BIN ?? "claude";
-const PAGE_W = 1404;
-const PAGE_H = 1872;
-const HALF = PAGE_W / 2;
 const QUIET_MS = Number(process.env.QUIET_MS ?? 60_000);
 const QUESTION_WINDOW_MS = 20 * 60_000;
 
 const cfg = (f: string, env: string) => process.env[env]?.trim() || readFileSync(join(CFG, f), "utf8").trim();
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
 
-type Range = [number, number];
+type Ack = Column & { ids: string[]; range: Range };
 type DocState = {
   hash: string;
   seen: Record<string, string[]>;
   notes: Record<string, Range[]>;
-  answered?: Record<string, { x0: number; y0: number; x1: number; y1: number }[]>;
+  answered?: Record<string, Box[]>;
+  acks?: Record<string, Ack>;
 };
-type State = { docs: Record<string, DocState> };
+type Retry = { attempts: number; nextAt: number; error: string };
+type State = { docs: Record<string, DocState>; retries?: Record<string, Retry>; parked?: Record<string, string> };
 function loadState(): State | null {
   for (const f of [STATE_FILE, `${STATE_FILE}.bak`]) {
     if (!existsSync(f)) continue;
@@ -57,7 +82,12 @@ const inLane = (name: string) => name.startsWith("[test]") === (LANE === "test")
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VERSION = createHash("sha1")
   .update(
-    ["remarkable-ask.mts", "../app/lib/remarkable/editor.ts", "../app/lib/remarkable/sticky.ts"]
+    [
+      "remarkable-ask.mts",
+      "../app/lib/remarkable/editor.ts",
+      "../app/lib/remarkable/sticky.ts",
+      "../app/lib/remarkable/detect.ts",
+    ]
       .map((f) => readFileSync(join(HERE, f), "utf8"))
       .join(""),
   )
@@ -73,8 +103,28 @@ async function renewSession(reason: string) {
   apiAt = Date.now();
   log(`renewed reMarkable session (${reason})`);
 }
+const status = {
+  startedAt: Date.now(),
+  lastCloudOk: 0,
+  lastClaudeOk: 0,
+  lastClaudeError: "",
+  lastAnswerAt: 0,
+  throttledUntil: 0,
+};
+let throttleMs = 0;
+const throttled = () => Date.now() < status.throttledUntil;
+function noteThrottle(where: string) {
+  throttleMs = nextBackoff(throttleMs);
+  status.throttledUntil = Date.now() + throttleMs;
+  log(`reMarkable is throttling us (${where}); pausing cloud calls for ${throttleMs / 1000}s`);
+}
+function cloudOk() {
+  status.lastCloudOk = Date.now();
+  if (!throttled()) throttleMs = 0;
+}
 async function onError(where: string, e: unknown) {
-  if (isAuthError(e))
+  if (isThrottle(e)) noteThrottle(where);
+  else if (isAuthError(e))
     await renewSession(`${where} auth error`).catch((err) => log("renew failed", err?.message ?? err));
   else log(`${where} error`, (e as Error)?.message ?? e);
 }
@@ -84,12 +134,9 @@ setInterval(() => {
 }, 10 * 60_000);
 const authorUuid = cfg("author-uuid", "REMARKABLE_AUTHOR_UUID").toLowerCase();
 
-// biome-ignore lint/suspicious/noExplicitAny: rm6 blocks
-type Block = any;
-type Box = { x0: number; y0: number; x1: number; y1: number };
-type Word = Box & { text: string };
-
 const firstSeen = new Map<string, number>();
+const inflight = new Set<string>();
+const BACKOFF_MIN = [1, 2, 5, 15, 30, 60];
 const POKE_MS = Number(process.env.POKE_MS ?? 10_000);
 const ACTIVE_MS = 30 * 60_000;
 const IDLE_POKE_MS = 60_000;
@@ -99,37 +146,6 @@ let pokeTarget: { docId: string; pageId: string } | undefined;
 const timers = new Map<string, NodeJS.Timeout>();
 const pendingKeys = new Map<string, string>();
 
-function isGreen(color: number, rgba?: number) {
-  if (rgba !== undefined && rgba !== 0) {
-    const r = (rgba >> 16) & 0xff;
-    const g = (rgba >> 8) & 0xff;
-    const b = rgba & 0xff;
-    if (r || g || b) return g > r + 30 && g > b + 10;
-  }
-  return color === 4 || color === 10;
-}
-
-const HIGHLIGHTER = [5, 18];
-
-function isSendMark(b: Block) {
-  if (b.type !== "sceneLineItem" || HIGHLIGHTER.includes(b.item.value.tool)) return false;
-  if (!isGreen(b.item.value.color, b.item.value.colorRgba)) return false;
-  const ps: { x: number; y: number }[] = b.item.value.points;
-  if (ps.length < 4) return false;
-  const xs = ps.map((p) => p.x);
-  const ys = ps.map((p) => p.y);
-  const w = Math.max(...xs) - Math.min(...xs);
-  const h = Math.max(...ys) - Math.min(...ys);
-  if (w < 12 || h < 12 || w > 300 || h > 300) return false;
-  const k = ys.indexOf(Math.max(...ys));
-  if (k < 1 || k > ps.length - 2) return false;
-  const [s, v, e] = [ps[0], ps[k], ps[ps.length - 1]];
-  const down = v.y - s.y;
-  const up = v.y - e.y;
-  return down > 4 && up > down * 1.2 && v.x > s.x - 8 && e.x > v.x + 5 && e.y < s.y;
-}
-const NOT_WRITING = [5, 18, 6, 8, 23];
-
 function isOurs(page: { blocks: Block[] }, b: Block) {
   const authors: Map<number, string> = page.blocks.find((x: Block) => x.type === "authorIds")?.authors ?? new Map();
   return authors.get(b.item.itemId.authorId)?.toLowerCase() === authorUuid;
@@ -138,79 +154,10 @@ function isOurs(page: { blocks: Block[] }, b: Block) {
 const pageIds = (content: Block): string[] =>
   content.pages ?? content.cPages?.pages?.filter((p: Block) => !p.deleted).map((p: Block) => p.id) ?? [];
 
-function boxOf(b: Block): Box {
-  if (b.type === "sceneGlyphItem") {
-    const rs = b.item.value.rectangles;
-    return {
-      x0: Math.min(...rs.map((r: Block) => r.x)),
-      y0: Math.min(...rs.map((r: Block) => r.y)),
-      x1: Math.max(...rs.map((r: Block) => r.x + r.w)),
-      y1: Math.max(...rs.map((r: Block) => r.y + r.h)),
-    };
-  }
-  const ps = b.item.value.points;
-  return {
-    x0: Math.min(...ps.map((p: Block) => p.x)),
-    y0: Math.min(...ps.map((p: Block) => p.y)),
-    x1: Math.max(...ps.map((p: Block) => p.x)),
-    y1: Math.max(...ps.map((p: Block) => p.y)),
-  };
-}
-
-const union = (a: Box, b: Box): Box => ({
-  x0: Math.min(a.x0, b.x0),
-  y0: Math.min(a.y0, b.y0),
-  x1: Math.max(a.x1, b.x1),
-  y1: Math.max(a.y1, b.y1),
-});
-
-function clusterByY<T>(items: T[], box: (t: T) => Box, gap: number) {
-  const sorted = [...items].sort((a, b) => box(a).y0 - box(b).y0);
-  const clusters: { items: T[]; box: Box }[] = [];
-  for (const it of sorted) {
-    const b = box(it);
-    const last = clusters[clusters.length - 1];
-    if (last && b.y0 <= last.box.y1 + gap) {
-      last.items.push(it);
-      last.box = union(last.box, b);
-    } else clusters.push({ items: [it], box: b });
-  }
-  return clusters;
-}
-
-function passages(glyphs: Block[]) {
-  const sorted = [...glyphs].sort((a, b) => (a.item.value.start ?? 0) - (b.item.value.start ?? 0));
-  const out: { text: string; box: Box }[] = [];
-  let end = Number.NEGATIVE_INFINITY;
-  for (const g of sorted) {
-    const v = g.item.value;
-    const last = out[out.length - 1];
-    if (last && v.start !== undefined && v.start <= end + 3) {
-      last.text += ` ${v.text}`;
-      last.box = union(last.box, boxOf(g));
-    } else out.push({ text: v.text, box: boxOf(g) });
-    end = Math.max(end, (v.start ?? 0) + v.length);
-  }
-  return out;
-}
-
 async function pdfWords(pdfPath: string, pageNo: number) {
   const out = join(pdfPath, `../bbox-${pageNo}.html`);
   await run("pdftotext", ["-f", String(pageNo), "-l", String(pageNo), "-bbox", pdfPath, out]);
-  const html = readFileSync(out, "utf8");
-  const size = html.match(/<page width="([\d.]+)" height="([\d.]+)"/);
-  const pw = size ? Number(size[1]) : 445;
-  const scale = PAGE_W / pw;
-  const words: Word[] = [
-    ...html.matchAll(/<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)</g),
-  ].map((m) => ({
-    x0: Number(m[1]) * scale - HALF,
-    y0: Number(m[2]) * scale,
-    x1: Number(m[3]) * scale - HALF,
-    y1: Number(m[4]) * scale,
-    text: m[5],
-  }));
-  return { words, pointWidth: pw };
+  return parseBboxHtml(readFileSync(out, "utf8"));
 }
 
 async function pageImage(
@@ -297,11 +244,16 @@ async function askClaude(dir: string, prompt: string) {
     { cwd: dir, timeout: 240_000, maxBuffer: 16 << 20, env: { ...process.env, ANTHROPIC_API_KEY: "" } },
   );
   const out: string[] = [];
+  const errOut: string[] = [];
   child.stdout?.on("data", (d) => out.push(String(d)));
+  child.stderr?.on("data", (d) => errOut.push(String(d)));
+  child.stdin?.on("error", () => {});
   child.stdin?.end(`${JSON.stringify(message)}\n`);
   await new Promise<void>((resolve, reject) => {
     child.on("error", reject);
-    child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`claude exited ${code}`))));
+    child.on("close", (code) =>
+      code === 0 ? resolve() : reject(new Error(`claude exited ${code}: ${errOut.join("").slice(-300)}`)),
+    );
   });
   const result = out
     .join("")
@@ -319,86 +271,75 @@ async function askClaude(dir: string, prompt: string) {
   return parsed;
 }
 
-function mainTextRight(words: Word[]) {
-  if (!words.length) return HALF - 360;
-  const covered = new Uint8Array(PAGE_W);
-  for (const w of words)
-    for (let x = Math.max(0, Math.floor(w.x0 + HALF)); x < Math.min(PAGE_W, Math.ceil(w.x1 + HALF)); x++)
-      covered[x] = 1;
-  for (let x = HALF; x < PAGE_W; x++) {
-    if (covered[x]) continue;
-    let end = x;
-    while (end < PAGE_W && !covered[end]) end++;
-    if (end - x >= 20) return x - HALF;
-    x = end;
-  }
-  return HALF - 5;
-}
+const NOTE = { size: 24, pad: 16, penWidth: 9 };
 
-function noteColumn(words: Word[]) {
-  const x = mainTextRight(words) + 22;
-  const width = HALF - 14 - x;
-  return width >= 230 ? { x, width, inMargin: true } : { x: -HALF + 60, width: PAGE_W - 120, inMargin: false };
-}
-
-function marginText(words: Word[]) {
-  const right = mainTextRight(words);
-  return words.filter((w) => w.x0 > right + 10).map(({ x0, y0, x1, y1 }) => ({ x0, y0: y0 - 6, x1, y1: y1 + 6 }));
-}
-
-function freeSlot(want: number, height: number, blocked: Range[]) {
-  const fits = (y: number) =>
-    y >= 12 && y + height <= PAGE_H - 12 && blocked.every(([a, b]) => y + height < a - 10 || y > b + 10);
-  const candidates = [want, ...blocked.flatMap(([a, b]) => [b + 12, a - height - 12])]
-    .map((y) => Math.max(12, Math.min(y, PAGE_H - height - 12)))
-    .sort((p, q) => Math.abs(p - want) - Math.abs(q - want));
-  return candidates.find(fits) ?? Math.max(12, Math.min(want, PAGE_H - height - 12));
-}
-
-async function writeNotes(
+async function editNotes(
   docId: string,
   pageId: string,
-  words: Word[],
+  col: Column,
   notes: { text: string; anchor: Box }[],
   avoid: Box[],
+  opts: { remove?: string[]; at?: number } = {},
 ) {
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     try {
       const doc = (await api.listItems(true)).find((i) => i.id === docId);
-      if (!doc) return;
+      if (!doc) return [];
       const page = (await api.getRmPage(doc, pageId)) as Block;
-      if (!page) return;
+      if (!page) return [];
       const ed = new PageEditor(page, authorUuid);
       const docState = state.docs[docId];
-      const col = noteColumn(words);
+      const remove = new Set(opts.remove ?? []);
+      if (remove.size) ed.deleteLines((b: Block) => remove.has(crdtKey(b.item.itemId)));
+      const ack = docState.acks?.[pageId];
+      const kept = (docState.notes[pageId] ?? []).filter(
+        (r) => !(ack && remove.has(ack.ids[0]) && r[0] === ack.range[0] && r[1] === ack.range[1]),
+      );
       const blocked: Range[] = [
-        ...(docState.notes[pageId] ?? []),
+        ...kept,
         ...avoid.filter((b) => b.x1 > col.x && b.x0 < col.x + col.width).map((b) => [b.y0, b.y1] as Range),
       ];
-      const placed: Range[] = [];
-      const ids: ReturnType<PageEditor["addStrokes"]> = [];
-      for (const n of notes.sort((a, b) => a.anchor.y0 - b.anchor.y0)) {
-        const probe = stickyNote(n.text, { x: col.x, y: 0, width: col.width, size: 24, pad: 16, penWidth: 9 });
-        const want = col.inMargin ? n.anchor.y0 : n.anchor.y1 + 16;
-        const y = freeSlot(want, probe.height, [...blocked, ...placed]);
-        const note = stickyNote(n.text, { x: col.x, y, width: col.width, size: 24, pad: 16, penWidth: 9 });
-        ids.push(...ed.addStrokes(note.strokes));
-        placed.push([y, y + note.height]);
+      const groups: { ids: string[]; range: Range }[] = [];
+      for (const n of [...notes].sort((a, b) => a.anchor.y0 - b.anchor.y0)) {
+        const probe = stickyNote(n.text, { x: col.x, y: 0, width: col.width, ...NOTE });
+        const want = opts.at ?? (col.inMargin ? n.anchor.y0 : n.anchor.y1 + 16);
+        const y = freeSlot(want, probe.height, [...blocked, ...groups.map((g) => g.range)]);
+        const note = stickyNote(n.text, { x: col.x, y, width: col.width, ...NOTE });
+        groups.push({ ids: ed.addStrokes(note.strokes).map(crdtKey), range: [y, y + note.height] });
       }
       const ref = await api.putRmPage(doc, pageId, ed.scene() as Block);
-      docState.notes[pageId] = [...(docState.notes[pageId] ?? []), ...placed];
-      docState.seen[pageId] = [...(docState.seen[pageId] ?? []), ...ids.map(crdtKey)];
-      docState.hash = ref.hash;
+      docState.notes[pageId] = [...kept, ...groups.map((g) => g.range)];
+      docState.seen[pageId] = [...(docState.seen[pageId] ?? []), ...groups.flatMap((g) => g.ids)];
+      if (docState.hash === doc.hash) docState.hash = ref.hash;
       save();
-      return;
+      return groups;
     } catch (err) {
-      if ((err instanceof GenerationError || err instanceof HashNotFoundError) && attempt < 4) continue;
+      if ((err instanceof GenerationError || err instanceof HashNotFoundError || isThrottle(err)) && attempt < 6) {
+        await new Promise((r) => setTimeout(r, (isThrottle(err) ? 10_000 : 1000) * (attempt + 1)));
+        continue;
+      }
       throw err;
     }
   }
 }
 
+async function setAck(docId: string, pageId: string, col: Column, text: string, anchor: Box, avoid: Box[]) {
+  const docState = state.docs[docId];
+  const prev = docState.acks?.[pageId];
+  const groups = await editNotes(docId, pageId, col, [{ text, anchor }], avoid, {
+    remove: prev?.ids,
+    at: prev?.range[0],
+  });
+  if (!groups.length) return;
+  docState.acks = {
+    ...(docState.acks ?? {}),
+    [pageId]: { ids: groups[0].ids, range: groups[0].range, x: col.x, width: col.width, inMargin: col.inMargin },
+  };
+  save();
+}
+
 async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: Block[], writing: Block[]) {
+  state.docs[doc.id] ??= { hash: "", seen: {}, notes: {} };
   const dir = mkdtempSync(join(tmpdir(), "rm-ask-"));
   try {
     const pdfPath = join(dir, "doc.pdf");
@@ -406,7 +347,6 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
     const { words, pointWidth } = await pdfWords(pdfPath, pageNo);
 
     const glyphs = triggers.filter((b) => b.type === "sceneGlyphItem");
-    const marks = triggers.filter(isSendMark);
     const strokeHighlights = triggers.filter((b) => b.type === "sceneLineItem" && !isSendMark(b));
     const passageList = [
       ...passages(glyphs),
@@ -419,19 +359,8 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
         return { text, box };
       }),
     ];
-    const highlightBoxes = [
-      ...glyphs.flatMap((g) =>
-        g.item.value.rectangles.map((r: Block) => ({ x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h })),
-      ),
-      ...strokeHighlights.map(boxOf),
-    ];
-    const near = [...highlightBoxes, ...marks.map(boxOf)];
-    const hl = near.length ? near.reduce(union) : { x0: -HALF, y0: 0, x1: HALF, y1: PAGE_H };
-
-    const questions = clusterByY(writing, boxOf, 45)
-      .filter((c) => c.box.x1 - c.box.x0 > 25 || c.box.y1 - c.box.y0 > 25)
-      .filter((c) => c.box.y0 < hl.y1 + 220 && c.box.y1 > hl.y0 - 220)
-      .map((c, i) => ({ id: `Q${i + 1}`, box: c.box, strokes: c.items }));
+    const hlBoxes = highlightBoxes(triggers);
+    const { questions, hl } = findQuestions(triggers, writing);
 
     let targets: { id: string; anchor: Box }[];
     let task: string;
@@ -451,6 +380,15 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
         `Return ONLY a JSON object mapping each label to its explanation, like {${targets.map((t) => `"${t.id}": "..."`).join(", ")}}.`,
       ].join("\n");
     }
+    log(`p${pageNo}: ${targets.length} target(s) [${targets.map((t) => t.id).join(", ")}]`);
+    if (!targets.length) return;
+
+    const col = noteColumn(words);
+    const avoid = [...questions.map((q) => q.box), ...marginText(words)];
+    if (!process.env.DRY)
+      await setAck(doc.id, pageId, col, "Claude is thinking...", targets[0].anchor, avoid).catch((e) =>
+        log("ack failed", (e as Error)?.message ?? e),
+      );
 
     const crop = [...questions.map((q) => q.box), hl].reduce(union);
     await pageImage(
@@ -458,7 +396,7 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
       pdfPath,
       pageNo,
       pointWidth,
-      highlightBoxes,
+      hlBoxes,
       writing,
       questions.map((q) => ({ text: q.id, box: q.box })),
       crop,
@@ -481,42 +419,49 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
       "- Be concrete and specific to this document; avoid vague restatements of the highlighted text.",
       "Finish with ONLY the JSON object described above.",
     ].join("\n\n");
-    log(`p${pageNo}: ${targets.length} target(s) [${targets.map((t) => t.id).join(", ")}]`);
     const t0 = Date.now();
     const replies = await askClaude(dir, prompt);
     log(`claude took ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    status.lastClaudeOk = Date.now();
     const notes = targets.filter((t) => replies[t.id]).map((t) => ({ text: replies[t.id], anchor: t.anchor }));
+    if (!notes.length)
+      throw new Error(`Claude's JSON had none of the labels: ${JSON.stringify(replies).slice(0, 200)}`);
     for (const n of notes) log(`  ${Math.round(n.anchor.y0)}: ${n.text}`);
     if (process.env.DRY) {
       writeFileSync(process.env.DRY, readFileSync(join(dir, "page.png")));
       return;
     }
-    const answered = state.docs[doc.id];
-    answered.answered = {
-      ...(answered.answered ?? {}),
-      [pageId]: [...(answered.answered?.[pageId] ?? []), ...highlightBoxes],
+    const docState = state.docs[doc.id];
+    await editNotes(doc.id, pageId, col, notes, avoid, { remove: docState.acks?.[pageId]?.ids });
+    if (docState.acks) delete docState.acks[pageId];
+    docState.answered = {
+      ...(docState.answered ?? {}),
+      [pageId]: [...(docState.answered?.[pageId] ?? []), ...hlBoxes],
     };
-    await writeNotes(doc.id, pageId, words, notes, [...questions.map((q) => q.box), ...marginText(words)]);
+    status.lastAnswerAt = Date.now();
+    save();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
+type Job = { pageId: string; pageNo: number; triggers: Block[]; writing: Block[]; keys: string[] };
+
 async function processDoc(doc: Entry, commit: boolean) {
+  if (commit && inflight.has(doc.id)) return;
   if (!state.docs[doc.id]) state.docs[doc.id] = { hash: "", seen: {}, notes: {} };
   const docState = state.docs[doc.id];
   const ids = pageIds(await api.getContent(doc));
   const pages = (await api.getRmPages(doc)) as Map<string, Block>;
+  cloudOk();
   const now = Date.now();
-  const jobs: [string, number, Block[], Block[]][] = [];
+  const jobs: Job[] = [];
   let pending = false;
   let sendNow = false;
   const pendingItems: string[] = [];
   for (const [pageId, page] of pages) {
     const seen = new Set(docState.seen[pageId] ?? []);
-    const items = page.blocks.filter(
-      (b: Block) => (b.type === "sceneLineItem" || b.type === "sceneGlyphItem") && b.item.value,
-    );
+    const items = visibleItems(page);
     const fresh = items.filter((b: Block) => !seen.has(crdtKey(b.item.itemId)) && !isOurs(page, b));
     if (fresh.length && !firstRun) activity.set(doc.id, { at: now, pageId });
     for (const b of fresh)
@@ -527,14 +472,7 @@ async function processDoc(doc: Entry, commit: boolean) {
       const x = boxOf(b);
       return done.some((d) => x.x0 < d.x1 - 4 && x.x1 > d.x0 + 4 && x.y0 < d.y1 - 4 && x.y1 > d.y0 + 4);
     };
-    const triggers = firstRun
-      ? []
-      : fresh.filter(
-          (b: Block) =>
-            (b.type === "sceneGlyphItem" || HIGHLIGHTER.includes(b.item.value.tool)) &&
-            isGreen(b.item.value.color, b.item.value.colorRgba) &&
-            !overlapsDone(b),
-        );
+    const triggers = firstRun ? [] : fresh.filter((b: Block) => isHighlight(b) && !overlapsDone(b));
     const sendMarks = firstRun ? [] : fresh.filter(isSendMark);
     if (!triggers.length && !sendMarks.length) {
       const stale = fresh.filter(
@@ -548,21 +486,27 @@ async function processDoc(doc: Entry, commit: boolean) {
     if (sendMarks.length) sendNow = true;
     for (const b of fresh) pendingItems.push(`${pageId}/${crdtKey(b.item.itemId)}`);
     if (!commit) continue;
-    const writing = fresh.filter(
-      (b: Block) => b.type === "sceneLineItem" && !NOT_WRITING.includes(b.item.value.tool) && !isSendMark(b),
-    );
-    jobs.push([pageId, ids.indexOf(pageId) + 1, [...triggers, ...sendMarks], writing]);
-    docState.seen[pageId] = items.map((b: Block) => crdtKey(b.item.itemId));
+    jobs.push({
+      pageId,
+      pageNo: ids.indexOf(pageId) + 1,
+      triggers: [...triggers, ...sendMarks],
+      writing: fresh.filter(isWriting),
+      keys: items.map((b: Block) => crdtKey(b.item.itemId)),
+    });
   }
   if (!pending || commit) docState.hash = doc.hash;
   save();
   if (pending && !commit) {
     const key = pendingItems.sort().join(",");
-    if (!sendNow && timers.has(doc.id) && pendingKeys.get(doc.id) === key) return;
+    const unchanged = pendingKeys.get(doc.id) === key;
+    if (state.retries?.[doc.id] && unchanged) return;
+    if (state.parked?.[doc.id] && !sendNow) return;
+    if (!sendNow && timers.has(doc.id) && unchanged) return;
     pendingKeys.set(doc.id, key);
     clearTimeout(timers.get(doc.id));
     timers.delete(doc.id);
     if (sendNow) {
+      if (state.parked) delete state.parked[doc.id];
       log(`"${doc.visibleName}": send mark, answering now`);
       return processDoc(doc, true);
     }
@@ -571,16 +515,91 @@ async function processDoc(doc: Entry, commit: boolean) {
       doc.id,
       setTimeout(async () => {
         timers.delete(doc.id);
-        const latest = (await api.listItems(true)).find((i) => i.id === doc.id);
-        if (latest) await processDoc(latest, true).catch((e) => onError("process", e));
+        try {
+          const latest = (await api.listItems(true)).find((i) => i.id === doc.id);
+          if (latest) await processDoc(latest, true);
+        } catch (e) {
+          await onError("process", e);
+        }
       }, QUIET_MS),
     );
+    return;
   }
-  for (const [pageId, pageNo, triggers, writing] of jobs) {
+  if (!commit || !jobs.length) return;
+  inflight.add(doc.id);
+  state.retries ??= {};
+  const before = state.retries[doc.id];
+  state.retries[doc.id] = {
+    attempts: before?.attempts ?? 0,
+    nextAt: Date.now() + 5 * 60_000,
+    error: before?.error ?? "interrupted before finishing",
+  };
+  save();
+  const failures: { job: Job; err: unknown }[] = [];
+  try {
+    for (const job of jobs) {
+      try {
+        await answerPage(doc, job.pageId, job.pageNo, job.triggers, job.writing);
+        docState.seen[job.pageId] = [...new Set([...(docState.seen[job.pageId] ?? []), ...job.keys])];
+        save();
+      } catch (err) {
+        log(`failed on "${doc.visibleName}" p${job.pageNo}:`, (err as Error)?.message ?? err);
+        failures.push({ job, err });
+      }
+    }
+  } finally {
+    inflight.delete(doc.id);
+  }
+  if (!failures.length) {
+    delete state.retries[doc.id];
+    save();
+    return;
+  }
+  const attempts = (before?.attempts ?? 0) + 1;
+  const reason = reasonOf(failures[0].err);
+  const giveUp = attempts > BACKOFF_MIN.length;
+  if (giveUp) {
+    delete state.retries[doc.id];
+    state.parked ??= {};
+    state.parked[doc.id] = reason;
+    log(`GAVE UP on "${doc.visibleName}" after ${attempts - 1} retries: ${reason}`);
+  } else {
+    const wait = BACKOFF_MIN[attempts - 1];
+    state.retries[doc.id] = { attempts, nextAt: Date.now() + wait * 60_000, error: reason };
+    log(`will retry "${doc.visibleName}" in ${wait} min (${reason})`);
+  }
+  save();
+  for (const { job } of failures) {
+    const ack = docState.acks?.[job.pageId];
+    if (!ack) continue;
+    const text = giveUp
+      ? `(!) Claude couldn't answer: ${reason}. Tick a green check to try again.`
+      : `(!) Claude couldn't answer yet: ${reason}. Retrying in ${BACKOFF_MIN[attempts - 1]} min.`;
+    await setAck(doc.id, job.pageId, ack, text, { x0: 0, y0: ack.range[0], x1: 0, y1: ack.range[0] }, []).catch((e) =>
+      log("failure note failed", (e as Error)?.message ?? e),
+    );
+  }
+}
+
+async function retryDue() {
+  for (const [docId, r] of Object.entries(state.retries ?? {})) {
+    if (r.nextAt > Date.now() || inflight.has(docId) || throttled()) continue;
     try {
-      await answerPage(doc, pageId, pageNo, triggers, writing);
-    } catch (err) {
-      log(`failed on "${doc.visibleName}" p${pageNo}:`, err instanceof Error ? err.message : err);
+      const doc = (await api.listItems(true)).find((i) => i.id === docId);
+      if (!doc || doc.parent === "trash") {
+        delete state.retries?.[docId];
+        save();
+        continue;
+      }
+      log(`retrying "${doc.visibleName}" (attempt ${r.attempts + 1}, last error: ${r.error})`);
+      await processDoc(doc, true);
+    } catch (e) {
+      await onError("retry", e);
+      const cur = state.retries?.[docId];
+      if (cur) {
+        cur.nextAt = Date.now() + 60_000;
+        save();
+      }
     }
   }
 }
@@ -588,6 +607,7 @@ async function processDoc(doc: Entry, commit: boolean) {
 async function poke() {
   const now = Date.now();
   const items = await api.listItems(true);
+  cloudOk();
   const docs = items.filter(
     (i): i is Extract<Entry, { type: "DocumentType" }> =>
       i.type === "DocumentType" && i.fileType === "pdf" && i.parent !== "trash" && inLane(i.visibleName),
@@ -615,43 +635,47 @@ async function poke() {
   }
   if (!target || !pageId) return;
   const doc = target;
-  const id = doc.id;
-  {
-    const page = (await api.getRmPage(doc, pageId)) as Block;
-    if (!page) {
-      pokeTarget = undefined;
-      return;
-    }
-    const ed = new PageEditor(page, authorUuid);
-    const dot = ed.addLine({
-      tool: 17,
-      color: 0,
-      thicknessScale: 1,
-      startingLength: 0,
-      points: [
-        { x: 0, y: 0, speed: 0, width: 1, direction: 0, pressure: 0 },
-        { x: 1, y: 0, speed: 0, width: 1, direction: 0, pressure: 0 },
-      ],
-    });
-    ed.deleteLines((b: Block) => crdtKey(b.item.itemId) === crdtKey(dot));
-    const ref = await api.putRmPage(doc, pageId, ed.scene() as Block);
-    const st = state.docs[id];
-    if (st && st.hash === doc.hash) {
-      st.hash = ref.hash;
-      st.seen[pageId] = [...(st.seen[pageId] ?? []), crdtKey(dot)];
-      save();
-    }
+  const page = (await api.getRmPage(doc, pageId)) as Block;
+  if (!page) {
+    pokeTarget = undefined;
+    return;
+  }
+  const ed = new PageEditor(page, authorUuid);
+  const dot = ed.addLine({
+    tool: 17,
+    color: 0,
+    thicknessScale: 1,
+    startingLength: 0,
+    points: [
+      { x: 0, y: 0, speed: 0, width: 1, direction: 0, pressure: 0 },
+      { x: 1, y: 0, speed: 0, width: 1, direction: 0, pressure: 0 },
+    ],
+  });
+  ed.deleteLines((b: Block) => crdtKey(b.item.itemId) === crdtKey(dot));
+  const ref = await api.putRmPage(doc, pageId, ed.scene() as Block);
+  const st = state.docs[doc.id];
+  if (st && st.hash === doc.hash) {
+    st.hash = ref.hash;
+    st.seen[pageId] = [...(st.seen[pageId] ?? []), crdtKey(dot)];
+    save();
   }
 }
 
+const withTimeout = <T,>(p: Promise<T>, ms: number, what: string) =>
+  Promise.race([
+    p,
+    new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`${what} timed out after ${ms / 1000}s`)), ms)),
+  ]);
+
 let poking = false;
 setInterval(async () => {
-  if (poking || scanning) return;
+  if (poking || scanning || throttled()) return;
   poking = true;
   try {
     await withTimeout(poke(), 120_000, "poke");
   } catch (e) {
-    if (isAuthError(e)) await onError("poke", e);
+    if (isThrottle(e)) noteThrottle("poke");
+    else if (isAuthError(e)) await onError("poke", e);
     else if (!(e instanceof GenerationError || e instanceof HashNotFoundError))
       log("poke error", (e as Error)?.message ?? e);
   } finally {
@@ -659,14 +683,9 @@ setInterval(async () => {
   }
 }, POKE_MS);
 
-const withTimeout = <T,>(p: Promise<T>, ms: number, what: string) =>
-  Promise.race([
-    p,
-    new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`${what} timed out after ${ms / 1000}s`)), ms)),
-  ]);
 let lastScanOk = Date.now();
 setInterval(() => {
-  if (Date.now() - lastScanOk > 15 * 60_000) {
+  if (Date.now() - lastScanOk > 15 * 60_000 && !throttled()) {
     log("FATAL watchdog: no successful scan for 15 minutes, restarting");
     process.exit(1);
   }
@@ -675,6 +694,7 @@ setInterval(() => {
 let scanning: Promise<void> | null = null;
 let again = false;
 async function scan() {
+  if (throttled()) return;
   if (scanning) {
     again = true;
     return scanning;
@@ -684,6 +704,7 @@ async function scan() {
       do {
         again = false;
         const items = await api.listItems(true);
+        cloudOk();
         for (const doc of items) {
           if (
             doc.type !== "DocumentType" ||
@@ -694,6 +715,7 @@ async function scan() {
             continue;
           if (state.docs[doc.id]?.hash === doc.hash) continue;
           await processDoc(doc, false).catch((err) => onError(`scan "${doc.visibleName}"`, err));
+          if (throttled()) return;
         }
       } while (again);
       lastScanOk = Date.now();
@@ -706,29 +728,67 @@ async function scan() {
   return scanning;
 }
 
+async function claudeCanary() {
+  try {
+    const { stdout } = await run(
+      CLAUDE,
+      ["-p", "--model", "haiku", "--strict-mcp-config", "--no-session-persistence", "Reply with exactly: ok"],
+      { timeout: 120_000, env: { ...process.env, ANTHROPIC_API_KEY: "" } },
+    );
+    if (!/\bok\b/i.test(stdout)) throw new Error(stdout.slice(0, 200));
+    status.lastClaudeOk = Date.now();
+    status.lastClaudeError = "";
+    log("claude canary ok");
+  } catch (e) {
+    const err = e as Error & { stdout?: string; stderr?: string };
+    status.lastClaudeError = `${err.message} ${err.stdout ?? ""} ${err.stderr ?? ""}`.slice(0, 300);
+    log("CLAUDE CANARY FAILED:", status.lastClaudeError);
+  }
+}
+
 if (process.argv[2] === "test") {
   const doc = (await api.listItems(true)).find((i) => i.id === process.argv[3]) as Entry;
   const ids = pageIds(await api.getContent(doc));
   const pageNo = Number(process.argv[4]);
   const page = (await api.getRmPage(doc, ids[pageNo - 1])) as Block;
-  const items = page.blocks.filter(
-    (b: Block) => (b.type === "sceneLineItem" || b.type === "sceneGlyphItem") && b.item.value && !isOurs(page, b),
+  const items = visibleItems(page).filter((b: Block) => !isOurs(page, b));
+  await answerPage(
+    doc,
+    ids[pageNo - 1],
+    pageNo,
+    items.filter(isHighlight),
+    items.filter((b: Block) => isWriting(b) && b.item.value.tool !== 13),
   );
-  const triggers = items.filter(
-    (b: Block) =>
-      (b.type === "sceneGlyphItem" || HIGHLIGHTER.includes(b.item.value.tool)) &&
-      isGreen(b.item.value.color, b.item.value.colorRgba),
-  );
-  const writing = items.filter(
-    (b: Block) => b.type === "sceneLineItem" && !NOT_WRITING.includes(b.item.value.tool) && b.item.value.tool !== 13,
-  );
-  await answerPage(doc, ids[pageNo - 1], pageNo, triggers, writing);
   process.exit(0);
 }
+if (process.argv[2] === "canary") {
+  await claudeCanary();
+  process.exit(status.lastClaudeError ? 1 : 0);
+}
+
 await scan();
 log(`version ${VERSION} lane ${LANE}`);
 log(firstRun ? "baseline recorded; watching for green highlights" : "watching for green highlights");
 setInterval(() => scan().catch((e) => onError("poll", e)), 120_000);
+setInterval(() => retryDue().catch((e) => onError("retry", e)), 20_000);
+setTimeout(claudeCanary, 20_000);
+setInterval(claudeCanary, 6 * 60 * 60_000);
+setInterval(() => {
+  const s = {
+    ...status,
+    retries: Object.keys(state.retries ?? {}).length,
+    parked: Object.keys(state.parked ?? {}).length,
+    throttled: throttled(),
+  };
+  log("heartbeat", JSON.stringify(s));
+}, 10 * 60_000);
+if (process.env.PORT)
+  createServer((_req, res) => {
+    const ok = Date.now() - status.lastCloudOk < 5 * 60_000 || Date.now() - status.startedAt < 3 * 60_000;
+    res.writeHead(ok ? 200 : 503, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok, version: VERSION, lane: LANE, retries: state.retries ?? {}, ...status }));
+  }).listen(Number(process.env.PORT));
+
 for (;;) {
   try {
     for await (const { attributes } of api.listen()) {

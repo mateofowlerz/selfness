@@ -13,9 +13,10 @@ echo "previous good deployment: ${PREV:-none}"
 
 STAGE=$(mktemp -d)
 mkdir -p $STAGE/app/lib/remarkable $STAGE/scripts
-cp $SITE/app/lib/remarkable/{editor.ts,sticky.ts,font-ems-readability.json} $STAGE/app/lib/remarkable/
+cp $SITE/app/lib/remarkable/{editor.ts,sticky.ts,detect.ts,font-ems-readability.json} $STAGE/app/lib/remarkable/
 cp $SITE/scripts/remarkable-ask.mts $SITE/scripts/remarkable-ask.Dockerfile $STAGE/scripts/
-VERSION=$(cat $STAGE/scripts/remarkable-ask.mts $STAGE/app/lib/remarkable/*.ts | shasum | cut -c1-10)
+L=$STAGE/app/lib/remarkable
+VERSION=$(cat $STAGE/scripts/remarkable-ask.mts $L/editor.ts $L/sticky.ts $L/detect.ts | shasum | cut -c1-10)
 echo "deploying version $VERSION"
 (cd $STAGE && RAILWAY_TOKEN=$(cat $CFG/railway-project-token) railway up --service "$SID" --detach >/dev/null)
 rm -rf $STAGE
