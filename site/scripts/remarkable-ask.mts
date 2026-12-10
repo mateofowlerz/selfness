@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import puppeteer from "puppeteer-core";
 import { crdtKey, type Entry, GenerationError, HashNotFoundError, remarkable } from "rmapi-js";
-import { PageEditor } from "../app/lib/remarkable/page";
+import { PageEditor } from "../app/lib/remarkable/editor";
 import { stickyNote } from "../app/lib/remarkable/sticky";
 
 const run = promisify(execFile);
