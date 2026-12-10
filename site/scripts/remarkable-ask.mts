@@ -3,24 +3,23 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import puppeteer from "puppeteer-core";
+import { Resvg } from "@resvg/resvg-js";
 import { crdtKey, type Entry, GenerationError, HashNotFoundError, remarkable } from "rmapi-js";
 import { PageEditor } from "../app/lib/remarkable/editor";
 import { stickyNote } from "../app/lib/remarkable/sticky";
 
 const run = promisify(execFile);
 const HOME = process.env.HOME as string;
-const CFG = join(HOME, ".config/rmsend");
-const STATE_FILE = join(CFG, "ask-state.json");
+const CFG = process.env.RM_CONFIG_DIR ?? join(HOME, ".config/rmsend");
+const STATE_FILE = process.env.RM_STATE_FILE ?? join(CFG, "ask-state.json");
 const CLAUDE = process.env.CLAUDE_BIN ?? "claude";
-const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const PAGE_W = 1404;
 const PAGE_H = 1872;
 const HALF = PAGE_W / 2;
 const QUIET_MS = Number(process.env.QUIET_MS ?? 60_000);
 const QUESTION_WINDOW_MS = 20 * 60_000;
 
-const cfg = (f: string) => readFileSync(join(CFG, f), "utf8").trim();
+const cfg = (f: string, env: string) => process.env[env]?.trim() || readFileSync(join(CFG, f), "utf8").trim();
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
 
 type Range = [number, number];
@@ -30,8 +29,8 @@ const state: State = existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE
 const firstRun = !existsSync(STATE_FILE);
 const save = () => writeFileSync(STATE_FILE, JSON.stringify(state));
 
-const api = await remarkable(cfg("device-token"));
-const authorUuid = cfg("author-uuid").toLowerCase();
+const api = await remarkable(cfg("device-token", "REMARKABLE_DEVICE_TOKEN"));
+const authorUuid = cfg("author-uuid", "REMARKABLE_AUTHOR_UUID").toLowerCase();
 
 // biome-ignore lint/suspicious/noExplicitAny: rm6 blocks
 type Block = any;
@@ -199,26 +198,12 @@ async function pageImage(
         `<rect x="${l.box.x0 - left - 6}" y="${l.box.y0 - 6}" width="${l.box.x1 - l.box.x0 + 12}" height="${l.box.y1 - l.box.y0 + 12}" fill="none" stroke="red" stroke-width="2"/><text x="${l.box.x1 - left + 10}" y="${l.box.y0 + 28}" font-size="30" font-family="sans-serif" font-weight="bold" fill="red">${l.text}</text>`,
     ),
   ].join("");
-  const html = `<body style="margin:0;background:#fff"><div style="position:relative;width:${width}px;height:${PAGE_H}px"><img src="bg.png" style="position:absolute;left:${-HALF - left}px;top:0;width:${PAGE_W}px"><svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${PAGE_H}" style="position:absolute;left:0;top:0">${svg}</svg></div></body>`;
-  writeFileSync(join(dir, "page.html"), html);
-  const browser = await puppeteer.launch({
-    executablePath: CHROME,
-    headless: true,
-    args: ["--allow-file-access-from-files"],
-  });
-  try {
-    const page = await browser.newPage();
-    await page.setViewport({ width, height: PAGE_H });
-    await page.goto(`file://${join(dir, "page.html")}`, { waitUntil: "load" });
-    const y0 = Math.max(0, crop.y0 - 160);
-    const y1 = Math.min(PAGE_H, crop.y1 + 160);
-    await page.screenshot({
-      path: join(dir, "page.png") as `${string}.png`,
-      clip: { x: 0, y: y0, width, height: y1 - y0 },
-    });
-  } finally {
-    await browser.close();
-  }
+  const bg = readFileSync(join(dir, "bg.png")).toString("base64");
+  const y0 = Math.max(0, crop.y0 - 160);
+  const y1 = Math.min(PAGE_H, crop.y1 + 160);
+  const doc = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${width}" height="${y1 - y0}" viewBox="0 ${y0} ${width} ${y1 - y0}"><rect x="0" y="0" width="${width}" height="${PAGE_H}" fill="#fff"/><image x="${-HALF - left}" y="0" width="${PAGE_W}" height="${PAGE_H}" preserveAspectRatio="none" xlink:href="data:image/png;base64,${bg}"/>${svg}</svg>`;
+  const png = new Resvg(doc, { font: { loadSystemFonts: true }, fitTo: { mode: "original" } }).render().asPng();
+  writeFileSync(join(dir, "page.png"), png);
 }
 
 async function askClaude(dir: string, prompt: string) {
