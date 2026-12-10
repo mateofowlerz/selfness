@@ -2,10 +2,11 @@ import { extract } from "./extract";
 import { type MarkResult, markRead } from "./mark";
 import { renderPdf } from "./render";
 import { uploadPdf } from "./upload";
+import { widenPdf } from "./widen";
 
 export async function sendToRemarkable(url: string, { raw = false, dryRun = false } = {}) {
   const doc = await extract(url, { raw });
-  const pdf = doc.kind === "pdf" ? doc.pdf : await renderPdf(doc);
+  const pdf = doc.kind === "pdf" ? await widenPdf(doc.pdf) : await renderPdf(doc);
   const authors = doc.byline ? doc.byline.split(", ") : undefined;
   let markedRead: MarkResult | undefined;
   if (!dryRun) {
