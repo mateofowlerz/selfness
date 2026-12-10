@@ -17,7 +17,7 @@ const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Conte
 const PAGE_W = 1404;
 const PAGE_H = 1872;
 const HALF = PAGE_W / 2;
-const QUIET_MS = Number(process.env.QUIET_MS ?? 40_000);
+const QUIET_MS = Number(process.env.QUIET_MS ?? 20_000);
 const QUESTION_WINDOW_MS = 20 * 60_000;
 
 const cfg = (f: string) => readFileSync(join(CFG, f), "utf8").trim();
@@ -200,13 +200,53 @@ async function pageImage(
 }
 
 async function askClaude(dir: string, prompt: string) {
-  const { stdout } = await run(
+  const image = readFileSync(join(dir, "page.png")).toString("base64");
+  const message = {
+    type: "user",
+    message: {
+      role: "user",
+      content: [
+        { type: "image", source: { type: "base64", media_type: "image/png", data: image } },
+        { type: "text", text: prompt },
+      ],
+    },
+  };
+  const child = execFile(
     CLAUDE,
-    ["-p", "--model", "sonnet", "--allowedTools", "Read", "--output-format", "text", prompt],
-    { cwd: dir, timeout: 240_000, maxBuffer: 1 << 20, env: { ...process.env, ANTHROPIC_API_KEY: "" } },
+    [
+      "-p",
+      "--model",
+      process.env.ASK_MODEL ?? "sonnet",
+      "--effort",
+      process.env.ASK_EFFORT ?? "low",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--strict-mcp-config",
+      "--disable-slash-commands",
+      "--no-session-persistence",
+      "--tools",
+      "",
+    ],
+    { cwd: dir, timeout: 120_000, maxBuffer: 16 << 20, env: { ...process.env, ANTHROPIC_API_KEY: "" } },
   );
-  const json = stdout.match(/\{[\s\S]*\}/)?.[0];
-  if (!json) throw new Error(`no JSON in reply: ${stdout.slice(0, 200)}`);
+  const out: string[] = [];
+  child.stdout?.on("data", (d) => out.push(String(d)));
+  child.stdin?.end(`${JSON.stringify(message)}\n`);
+  await new Promise<void>((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`claude exited ${code}`))));
+  });
+  const result = out
+    .join("")
+    .split("\n")
+    .filter((l) => l.startsWith("{"))
+    .map((l) => JSON.parse(l))
+    .find((m) => m.type === "result");
+  const json = String(result?.result ?? "").match(/\{[\s\S]*\}/)?.[0];
+  if (!json) throw new Error(`no JSON in reply: ${String(result?.result ?? "").slice(0, 200)}`);
   const parsed = JSON.parse(json) as Record<string, string>;
   for (const k of Object.keys(parsed))
     parsed[k] = String(parsed[k])
@@ -279,7 +319,6 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
   try {
     const pdfPath = join(dir, "doc.pdf");
     writeFileSync(pdfPath, await api.getPdf(doc));
-    await run("pdftotext", ["-layout", pdfPath, join(dir, "document.txt")]);
     const { words, pointWidth } = await pdfWords(pdfPath, pageNo);
 
     const glyphs = triggers.filter((b) => b.type === "sceneGlyphItem");
@@ -313,7 +352,7 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
     if (questions.length) {
       targets = questions.map((q) => ({ id: q.id, anchor: q.box }));
       task = [
-        "./page.png shows the part of the page they're working on: the PDF, their highlights in green, and their handwriting in blue.",
+        "The attached image shows the part of the page they're working on: the PDF, their highlights in green, and their handwriting in blue.",
         `Each handwritten question is boxed in red and labeled ${questions.map((q) => q.id).join(", ")}. Each one is about the highlighted passage next to it.`,
         `Answer each question. Return ONLY a JSON object mapping each label to its answer, like {${questions.map((q) => `"${q.id}": "..."`).join(", ")}}.`,
         "If a label isn't a question (e.g. a plain note), explain the highlighted passage next to it instead.",
@@ -339,13 +378,24 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
       crop,
     );
 
+    await run("pdftotext", [
+      "-f",
+      String(Math.max(1, pageNo - 1)),
+      "-l",
+      String(pageNo + 1),
+      pdfPath,
+      join(dir, "nearby.txt"),
+    ]);
+    const nearby = readFileSync(join(dir, "nearby.txt"), "utf8").slice(0, 12_000);
     const prompt = [
-      `A reader is reading "${doc.visibleName}" on an e-ink tablet. The full text is in ./document.txt (read what you need). This is page ${pageNo}.`,
+      `A reader is reading "${doc.visibleName}" on an e-ink tablet. This is page ${pageNo}. Text of pages ${Math.max(1, pageNo - 1)}-${pageNo + 1}:\n"""\n${nearby}\n"""`,
       task,
       "Each answer goes in a tiny margin note: exactly ONE plain sentence of at most 20 words. Follow any style the reader asks for (e.g. explain like I'm 5). No markdown, no preamble, no restating the question.",
     ].join("\n");
     log(`p${pageNo}: ${targets.length} target(s) [${targets.map((t) => t.id).join(", ")}]`);
+    const t0 = Date.now();
     const replies = await askClaude(dir, prompt);
+    log(`claude took ${((Date.now() - t0) / 1000).toFixed(1)}s`);
     const notes = targets.filter((t) => replies[t.id]).map((t) => ({ text: replies[t.id], anchor: t.anchor }));
     for (const n of notes) log(`  ${Math.round(n.anchor.y0)}: ${n.text}`);
     if (process.env.DRY) {
