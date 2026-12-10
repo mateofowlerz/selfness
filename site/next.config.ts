@@ -20,7 +20,7 @@ const nextConfig: NextConfig = {
   outputFileTracingIncludes: {
     "/private/eag/api/*": ["./data/eag/guide.enc.json"],
     "/api/investigation/*": ["./data/investigation/*.json"],
-    "/api/remarkable": ["./node_modules/@sparticuz/chromium/bin/**"],
+    "/api/remarkable": ["./node_modules/@sparticuz/chromium/bin/**", "./node_modules/pdfjs-dist/legacy/build/**"],
     "/api/investigation/semantic": ["./data/investigation/semantic.json", "./data/investigation/vectors.f32"],
   },
   images: {

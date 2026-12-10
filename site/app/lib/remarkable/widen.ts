@@ -54,7 +54,8 @@ export async function hasNoteMargin(pdf: Uint8Array) {
       if (seen >= total * 0.75) return 1 - x >= 0.22;
     }
     return false;
-  } catch {
+  } catch (err) {
+    console.error("margin check failed", err);
     return false;
   }
 }
