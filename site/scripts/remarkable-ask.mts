@@ -17,7 +17,7 @@ const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Conte
 const PAGE_W = 1404;
 const PAGE_H = 1872;
 const HALF = PAGE_W / 2;
-const QUIET_MS = Number(process.env.QUIET_MS ?? 20_000);
+const QUIET_MS = Number(process.env.QUIET_MS ?? 60_000);
 const QUESTION_WINDOW_MS = 20 * 60_000;
 
 const cfg = (f: string) => readFileSync(join(CFG, f), "utf8").trim();
@@ -52,6 +52,24 @@ function isGreen(color: number, rgba?: number) {
 }
 
 const HIGHLIGHTER = [5, 18];
+
+function isSendMark(b: Block) {
+  if (b.type !== "sceneLineItem" || HIGHLIGHTER.includes(b.item.value.tool)) return false;
+  if (!isGreen(b.item.value.color, b.item.value.colorRgba)) return false;
+  const ps: { x: number; y: number }[] = b.item.value.points;
+  if (ps.length < 4) return false;
+  const xs = ps.map((p) => p.x);
+  const ys = ps.map((p) => p.y);
+  const w = Math.max(...xs) - Math.min(...xs);
+  const h = Math.max(...ys) - Math.min(...ys);
+  if (w < 12 || h < 12 || w > 300 || h > 300) return false;
+  const k = ys.indexOf(Math.max(...ys));
+  if (k < 1 || k > ps.length - 2) return false;
+  const [s, v, e] = [ps[0], ps[k], ps[ps.length - 1]];
+  const down = v.y - s.y;
+  const up = v.y - e.y;
+  return down > 4 && up > down * 1.2 && v.x > s.x - 8 && e.x > v.x + 5 && e.y < s.y;
+}
 const NOT_WRITING = [5, 18, 6, 8, 23];
 
 function isOurs(page: { blocks: Block[] }, b: Block) {
@@ -322,7 +340,8 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
     const { words, pointWidth } = await pdfWords(pdfPath, pageNo);
 
     const glyphs = triggers.filter((b) => b.type === "sceneGlyphItem");
-    const strokeHighlights = triggers.filter((b) => b.type === "sceneLineItem");
+    const marks = triggers.filter(isSendMark);
+    const strokeHighlights = triggers.filter((b) => b.type === "sceneLineItem" && !isSendMark(b));
     const passageList = [
       ...passages(glyphs),
       ...strokeHighlights.map((s) => {
@@ -340,7 +359,8 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
       ),
       ...strokeHighlights.map(boxOf),
     ];
-    const hl = highlightBoxes.reduce(union);
+    const near = [...highlightBoxes, ...marks.map(boxOf)];
+    const hl = near.length ? near.reduce(union) : { x0: -HALF, y0: 0, x1: HALF, y1: PAGE_H };
 
     const questions = clusterByY(writing, boxOf, 45)
       .filter((c) => c.box.x1 - c.box.x0 > 25 || c.box.y1 - c.box.y0 > 25)
@@ -422,6 +442,7 @@ async function processDoc(doc: Entry, commit: boolean) {
   const now = Date.now();
   const jobs: [string, number, Block[], Block[]][] = [];
   let pending = false;
+  let sendNow = false;
   for (const [pageId, page] of pages) {
     const seen = new Set(docState.seen[pageId] ?? []);
     const items = page.blocks.filter(
@@ -438,7 +459,8 @@ async function processDoc(doc: Entry, commit: boolean) {
             (b.type === "sceneGlyphItem" || HIGHLIGHTER.includes(b.item.value.tool)) &&
             isGreen(b.item.value.color, b.item.value.colorRgba),
         );
-    if (!triggers.length) {
+    const sendMarks = firstRun ? [] : fresh.filter(isSendMark);
+    if (!triggers.length && !sendMarks.length) {
       const stale = fresh.filter(
         (b: Block) => now - (firstSeen.get(`${pageId}/${crdtKey(b.item.itemId)}`) ?? now) > QUESTION_WINDOW_MS,
       );
@@ -447,16 +469,24 @@ async function processDoc(doc: Entry, commit: boolean) {
       continue;
     }
     pending = true;
+    if (sendMarks.length) sendNow = true;
     if (!commit) continue;
-    const writing = fresh.filter((b: Block) => b.type === "sceneLineItem" && !NOT_WRITING.includes(b.item.value.tool));
-    jobs.push([pageId, ids.indexOf(pageId) + 1, triggers, writing]);
+    const writing = fresh.filter(
+      (b: Block) => b.type === "sceneLineItem" && !NOT_WRITING.includes(b.item.value.tool) && !isSendMark(b),
+    );
+    jobs.push([pageId, ids.indexOf(pageId) + 1, [...triggers, ...sendMarks], writing]);
     docState.seen[pageId] = items.map((b: Block) => crdtKey(b.item.itemId));
   }
   if (!pending || commit) docState.hash = doc.hash;
   save();
   if (pending && !commit) {
     clearTimeout(timers.get(doc.id));
-    log(`"${doc.visibleName}": new green highlight, waiting ${QUIET_MS / 1000}s for you to finish`);
+    timers.delete(doc.id);
+    if (sendNow) {
+      log(`"${doc.visibleName}": send mark, answering now`);
+      return processDoc(doc, true);
+    }
+    log(`"${doc.visibleName}": new green highlight, answering in ${QUIET_MS / 1000}s unless you tick ✓ in green`);
     timers.set(
       doc.id,
       setTimeout(async () => {
