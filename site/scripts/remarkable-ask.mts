@@ -29,7 +29,24 @@ const state: State = existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE
 const firstRun = !existsSync(STATE_FILE);
 const save = () => writeFileSync(STATE_FILE, JSON.stringify(state));
 
-const api = await remarkable(cfg("device-token", "REMARKABLE_DEVICE_TOKEN"));
+const deviceToken = cfg("device-token", "REMARKABLE_DEVICE_TOKEN");
+let api = await remarkable(deviceToken);
+let apiAt = Date.now();
+const isAuthError = (e: unknown) => /401|expired|notification socket/i.test(String((e as Error)?.message ?? e));
+async function renewSession(reason: string) {
+  api = await remarkable(deviceToken);
+  apiAt = Date.now();
+  log(`renewed reMarkable session (${reason})`);
+}
+async function onError(where: string, e: unknown) {
+  if (isAuthError(e))
+    await renewSession(`${where} auth error`).catch((err) => log("renew failed", err?.message ?? err));
+  else log(`${where} error`, (e as Error)?.message ?? e);
+}
+setInterval(() => {
+  if (Date.now() - apiAt > 3 * 60 * 60_000)
+    renewSession("scheduled").catch((err) => log("renew failed", err?.message ?? err));
+}, 10 * 60_000);
 const authorUuid = cfg("author-uuid", "REMARKABLE_AUTHOR_UUID").toLowerCase();
 
 // biome-ignore lint/suspicious/noExplicitAny: rm6 blocks
@@ -482,7 +499,7 @@ async function processDoc(doc: Entry, commit: boolean) {
       setTimeout(async () => {
         timers.delete(doc.id);
         const latest = (await api.listItems(true)).find((i) => i.id === doc.id);
-        if (latest) await processDoc(latest, true).catch((e) => log("process error", e?.message ?? e));
+        if (latest) await processDoc(latest, true).catch((e) => onError("process", e));
       }, QUIET_MS),
     );
   }
@@ -550,7 +567,8 @@ setInterval(async () => {
   try {
     await poke();
   } catch (e) {
-    if (!(e instanceof GenerationError || e instanceof HashNotFoundError))
+    if (isAuthError(e)) await onError("poke", e);
+    else if (!(e instanceof GenerationError || e instanceof HashNotFoundError))
       log("poke error", (e as Error)?.message ?? e);
   } finally {
     poking = false;
@@ -571,7 +589,7 @@ async function scan() {
       for (const doc of items) {
         if (doc.type !== "DocumentType" || doc.fileType !== "pdf" || doc.parent === "trash") continue;
         if (state.docs[doc.id]?.hash === doc.hash) continue;
-        await processDoc(doc, false).catch((err) => log(`scan error on "${doc.visibleName}":`, err?.message ?? err));
+        await processDoc(doc, false).catch((err) => onError(`scan "${doc.visibleName}"`, err));
       }
     } while (again);
   })().finally(() => {
@@ -601,15 +619,16 @@ if (process.argv[2] === "test") {
 }
 await scan();
 log(firstRun ? "baseline recorded; watching for green highlights" : "watching for green highlights");
-setInterval(() => scan().catch((e) => log("poll error", e?.message ?? e)), 120_000);
+setInterval(() => scan().catch((e) => onError("poll", e)), 120_000);
 for (;;) {
   try {
     for await (const { attributes } of api.listen()) {
       if (attributes.sourceDeviceID === api.deviceId) continue;
-      await scan().catch((e) => log("scan error", e?.message ?? e));
+      await scan().catch((e) => onError("scan", e));
     }
   } catch (err) {
-    log("listen dropped:", err instanceof Error ? err.message : err);
+    if (isAuthError(err)) await onError("listen", err);
+    else log("listen dropped:", err instanceof Error ? err.message : err);
   }
   await new Promise((r) => setTimeout(r, 5000));
 }
