@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Resvg } from "@resvg/resvg-js";
 import { crdtKey, type Entry, GenerationError, HashNotFoundError, remarkable } from "rmapi-js";
@@ -25,9 +27,37 @@ const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
 type Range = [number, number];
 type DocState = { hash: string; seen: Record<string, string[]>; notes: Record<string, Range[]> };
 type State = { docs: Record<string, DocState> };
-const state: State = existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, "utf8")) : { docs: {} };
-const firstRun = !existsSync(STATE_FILE);
-const save = () => writeFileSync(STATE_FILE, JSON.stringify(state));
+function loadState(): State | null {
+  for (const f of [STATE_FILE, `${STATE_FILE}.bak`]) {
+    if (!existsSync(f)) continue;
+    try {
+      return JSON.parse(readFileSync(f, "utf8"));
+    } catch {
+      log(`state file ${f} is unreadable, trying backup`);
+    }
+  }
+  return null;
+}
+const loaded = loadState();
+const state: State = loaded ?? { docs: {} };
+const firstRun = !loaded;
+const save = () => {
+  if (existsSync(STATE_FILE)) copyFileSync(STATE_FILE, `${STATE_FILE}.bak`);
+  writeFileSync(`${STATE_FILE}.tmp`, JSON.stringify(state));
+  renameSync(`${STATE_FILE}.tmp`, STATE_FILE);
+};
+
+const LANE = process.env.RM_LANE === "test" ? "test" : "prod";
+const inLane = (name: string) => name.startsWith("[test]") === (LANE === "test");
+const HERE = dirname(fileURLToPath(import.meta.url));
+const VERSION = createHash("sha1")
+  .update(
+    ["remarkable-ask.mts", "../app/lib/remarkable/editor.ts", "../app/lib/remarkable/sticky.ts"]
+      .map((f) => readFileSync(join(HERE, f), "utf8"))
+      .join(""),
+  )
+  .digest("hex")
+  .slice(0, 10);
 
 const deviceToken = cfg("device-token", "REMARKABLE_DEVICE_TOKEN");
 let api = await remarkable(deviceToken);
@@ -530,7 +560,7 @@ async function poke() {
   const items = await api.listItems(true);
   const docs = items.filter(
     (i): i is Extract<Entry, { type: "DocumentType" }> =>
-      i.type === "DocumentType" && i.fileType === "pdf" && i.parent !== "trash",
+      i.type === "DocumentType" && i.fileType === "pdf" && i.parent !== "trash" && inLane(i.visibleName),
   );
   const active = [...activity].filter(([, a]) => now - a.at < ACTIVE_MS).map(([id]) => id);
   if (!active.length && now - lastIdlePoke < IDLE_POKE_MS) return;
@@ -602,7 +632,8 @@ async function scan() {
       again = false;
       const items = await api.listItems(true);
       for (const doc of items) {
-        if (doc.type !== "DocumentType" || doc.fileType !== "pdf" || doc.parent === "trash") continue;
+        if (doc.type !== "DocumentType" || doc.fileType !== "pdf" || doc.parent === "trash" || !inLane(doc.visibleName))
+          continue;
         if (state.docs[doc.id]?.hash === doc.hash) continue;
         await processDoc(doc, false).catch((err) => onError(`scan "${doc.visibleName}"`, err));
       }
@@ -633,6 +664,7 @@ if (process.argv[2] === "test") {
   process.exit(0);
 }
 await scan();
+log(`version ${VERSION} lane ${LANE}`);
 log(firstRun ? "baseline recorded; watching for green highlights" : "watching for green highlights");
 setInterval(() => scan().catch((e) => onError("poll", e)), 120_000);
 for (;;) {
