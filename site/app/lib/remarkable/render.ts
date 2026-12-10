@@ -3,11 +3,11 @@ import type { Article } from "./extract";
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 const CSS = `
-@page { size: 157mm 210mm; margin: 11mm 12mm 13mm 14mm; }
-html { font-family: "Literata", "Noto Serif", "Noto Sans Math", "Noto Sans Symbols 2", "Noto Sans Symbols", Georgia, serif; font-size: 11pt; line-height: 1.5; color: #000; -webkit-print-color-adjust: exact; }
+@page { size: 157mm 210mm; margin: 11mm 42mm 13mm 12mm; }
+html { font-family: "Literata", "Noto Serif", "Noto Sans Math", "Noto Sans Symbols 2", "Noto Sans Symbols", Georgia, serif; font-size: 10.5pt; line-height: 1.45; color: #000; -webkit-print-color-adjust: exact; }
 body { margin: 0; hyphens: auto; text-rendering: optimizeLegibility; font-variant-ligatures: common-ligatures; }
 header { border-bottom: 1.5px solid #000; padding-bottom: 4mm; margin-bottom: 6mm; }
-header h1 { font-size: 19pt; line-height: 1.2; margin: 0 0 2.5mm; font-weight: 700; hyphens: manual; }
+header h1 { font-size: 16pt; line-height: 1.2; margin: 0 0 2.5mm; font-weight: 700; hyphens: manual; }
 header .meta { font-family: "Inter", sans-serif; font-size: 8.5pt; color: #333; }
 header .meta a { color: inherit; text-decoration: none; word-break: break-all; }
 .subtitle { font-size: 12.5pt; font-style: italic; color: #222; }
