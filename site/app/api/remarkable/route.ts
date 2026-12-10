@@ -25,7 +25,7 @@ export async function POST(request: Request) {
     return Response.json({ error: "unauthorized", message: "✗ Not sent: bad token" }, { status: 401 });
   const params = new URL(request.url).searchParams;
   const text = await request.text();
-  let body: { url?: string; text?: string; raw?: boolean; preview?: boolean } = {};
+  let body: { url?: string; text?: string; raw?: boolean; preview?: boolean; force?: boolean } = {};
   try {
     body = JSON.parse(text);
   } catch {
@@ -36,8 +36,17 @@ export async function POST(request: Request) {
   if (!url) return Response.json({ error: "no url", message: "✗ Not sent: no link found" }, { status: 400 });
   const raw = Boolean(body.raw) || params.has("raw");
   const preview = Boolean(body.preview) || params.has("preview");
+  const force = Boolean(body.force) || params.has("force");
   try {
-    const result = await sendToRemarkable(url, { raw, dryRun: preview });
+    const result = await sendToRemarkable(url, { raw, dryRun: preview, force });
+    if (result.duplicate)
+      return Response.json({
+        ok: true,
+        duplicate: true,
+        title: result.title,
+        folder: result.duplicate.folder,
+        message: `Already on your tablet: ${result.title} (in ${result.duplicate.folder})`,
+      });
     if (preview)
       return new Response(Buffer.from(result.pdf), {
         headers: { "content-type": "application/pdf", "content-disposition": `inline; filename="preview.pdf"` },
@@ -49,7 +58,10 @@ export async function POST(request: Request) {
           ? `⚠️ ${mark.site} login expired, not marked read`
           : `⚠️ Not marked read on ${mark.site} (${mark.status})`
         : undefined;
-    const message = [`✓ ${result.title}`, mark?.status === "marked" ? `Marked read on ${mark.site}` : warning]
+    const message = [
+      `✓ ${result.title}${"folder" in result && result.folder ? ` → ${result.folder}` : ""}`,
+      mark?.status === "marked" ? `Marked read on ${mark.site}` : warning,
+    ]
       .filter(Boolean)
       .join("\n");
     return Response.json({
@@ -59,6 +71,7 @@ export async function POST(request: Request) {
       kind: result.kind,
       bytes: result.bytes,
       markedRead: mark?.status,
+      folder: "folder" in result ? result.folder : null,
       warning,
       message,
     });
