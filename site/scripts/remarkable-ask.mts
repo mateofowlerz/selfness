@@ -245,7 +245,7 @@ async function askClaude(dir: string, prompt: string) {
       "--model",
       process.env.ASK_MODEL ?? "sonnet",
       "--effort",
-      process.env.ASK_EFFORT ?? "low",
+      process.env.ASK_EFFORT ?? "medium",
       "--input-format",
       "stream-json",
       "--output-format",
@@ -255,9 +255,11 @@ async function askClaude(dir: string, prompt: string) {
       "--disable-slash-commands",
       "--no-session-persistence",
       "--tools",
-      "",
+      "WebSearch,WebFetch",
+      "--allowedTools",
+      "WebSearch,WebFetch",
     ],
-    { cwd: dir, timeout: 120_000, maxBuffer: 16 << 20, env: { ...process.env, ANTHROPIC_API_KEY: "" } },
+    { cwd: dir, timeout: 240_000, maxBuffer: 16 << 20, env: { ...process.env, ANTHROPIC_API_KEY: "" } },
   );
   const out: string[] = [];
   child.stdout?.on("data", (d) => out.push(String(d)));
@@ -407,20 +409,23 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
       crop,
     );
 
-    await run("pdftotext", [
-      "-f",
-      String(Math.max(1, pageNo - 1)),
-      "-l",
-      String(pageNo + 1),
-      pdfPath,
-      join(dir, "nearby.txt"),
-    ]);
-    const nearby = readFileSync(join(dir, "nearby.txt"), "utf8").slice(0, 12_000);
+    await run("pdftotext", [pdfPath, join(dir, "full.txt")]);
+    await run("pdftotext", ["-f", String(pageNo), "-l", String(pageNo), pdfPath, join(dir, "page.txt")]);
+    const full = readFileSync(join(dir, "full.txt"), "utf8").slice(0, 300_000);
+    const pageText = readFileSync(join(dir, "page.txt"), "utf8");
     const prompt = [
-      `A reader is reading "${doc.visibleName}" on an e-ink tablet. This is page ${pageNo}. Text of pages ${Math.max(1, pageNo - 1)}-${pageNo + 1}:\n"""\n${nearby}\n"""`,
+      `A reader is reading "${doc.visibleName}" on an e-ink tablet and asked about page ${pageNo}.`,
+      `FULL DOCUMENT TEXT (including footnotes and references):\n"""\n${full}\n"""`,
+      `TEXT OF PAGE ${pageNo}:\n"""\n${pageText}\n"""`,
       task,
-      "Each answer goes in a tiny margin note: exactly ONE plain sentence of at most 20 words. Follow any style the reader asks for (e.g. explain like I'm 5). No markdown, no preamble, no restating the question.",
-    ].join("\n");
+      ...(process.env.TEST_QUESTION ? [`(The handwriting in Q1 reads: "${process.env.TEST_QUESTION}")`] : []),
+      "How to answer:",
+      "- Simple questions (what does this mean, explain, ELI5): answer directly from the document, using what the rest of the document says, not just this page. Don't use tools.",
+      "- Questions about citations, sources, evidence, statistics, correlations, or whether a claim is true, and ANY question that names another paper/author or says check/verify/source: you MUST look it up before answering. Resolve the citation via the document's footnotes/references, then WebSearch for the actual source and WebFetch it (prefer arxiv.org abs/html pages; for LessWrong use the alignmentforum.org or greaterwrong.com mirror of the same post). Answer from what that source really says and name it as (Author Year). Never answer these from memory. If you couldn't open the source, say so in the answer.",
+      "- Length: each answer goes in a small margin note. Default 1-2 plain sentences, max 35 words. For explanations or fact-checks you may use up to 3 sentences, max 60 words. Follow any style the reader asks for (e.g. like I'm 5). No markdown, no preamble, don't restate the question.",
+      "- Be concrete and specific to this document; avoid vague restatements of the highlighted text.",
+      "Finish with ONLY the JSON object described above.",
+    ].join("\n\n");
     log(`p${pageNo}: ${targets.length} target(s) [${targets.map((t) => t.id).join(", ")}]`);
     const t0 = Date.now();
     const replies = await askClaude(dir, prompt);
