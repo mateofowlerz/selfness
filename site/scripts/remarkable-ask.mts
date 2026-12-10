@@ -25,7 +25,12 @@ const cfg = (f: string, env: string) => process.env[env]?.trim() || readFileSync
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
 
 type Range = [number, number];
-type DocState = { hash: string; seen: Record<string, string[]>; notes: Record<string, Range[]> };
+type DocState = {
+  hash: string;
+  seen: Record<string, string[]>;
+  notes: Record<string, Range[]>;
+  answered?: Record<string, { x0: number; y0: number; x1: number; y1: number }[]>;
+};
 type State = { docs: Record<string, DocState> };
 function loadState(): State | null {
   for (const f of [STATE_FILE, `${STATE_FILE}.bak`]) {
@@ -90,7 +95,7 @@ const ACTIVE_MS = 30 * 60_000;
 const IDLE_POKE_MS = 60_000;
 let lastIdlePoke = 0;
 const activity = new Map<string, { at: number; pageId?: string }>();
-const pokePages = new Map<string, string>();
+let pokeTarget: { docId: string; pageId: string } | undefined;
 const timers = new Map<string, NodeJS.Timeout>();
 const pendingKeys = new Map<string, string>();
 
@@ -466,6 +471,11 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
       writeFileSync(process.env.DRY, readFileSync(join(dir, "page.png")));
       return;
     }
+    const answered = state.docs[doc.id];
+    answered.answered = {
+      ...(answered.answered ?? {}),
+      [pageId]: [...(answered.answered?.[pageId] ?? []), ...highlightBoxes],
+    };
     await writeNotes(
       doc.id,
       pageId,
@@ -498,12 +508,18 @@ async function processDoc(doc: Entry, commit: boolean) {
     for (const b of fresh)
       if (!firstSeen.has(`${pageId}/${crdtKey(b.item.itemId)}`))
         firstSeen.set(`${pageId}/${crdtKey(b.item.itemId)}`, now);
+    const done = docState.answered?.[pageId] ?? [];
+    const overlapsDone = (b: Block) => {
+      const x = boxOf(b);
+      return done.some((d) => x.x0 < d.x1 - 4 && x.x1 > d.x0 + 4 && x.y0 < d.y1 - 4 && x.y1 > d.y0 + 4);
+    };
     const triggers = firstRun
       ? []
       : fresh.filter(
           (b: Block) =>
             (b.type === "sceneGlyphItem" || HIGHLIGHTER.includes(b.item.value.tool)) &&
-            isGreen(b.item.value.color, b.item.value.colorRgba),
+            isGreen(b.item.value.color, b.item.value.colorRgba) &&
+            !overlapsDone(b),
         );
     const sendMarks = firstRun ? [] : fresh.filter(isSendMark);
     if (!triggers.length && !sendMarks.length) {
@@ -565,24 +581,33 @@ async function poke() {
   const active = [...activity].filter(([, a]) => now - a.at < ACTIVE_MS).map(([id]) => id);
   if (!active.length && now - lastIdlePoke < IDLE_POKE_MS) return;
   if (!active.length) lastIdlePoke = now;
-  const recent = [...docs].sort((a, b) => Number(b.lastModified ?? 0) - Number(a.lastModified ?? 0))[0];
-  const targets = new Set(active.length ? active : recent ? [recent.id] : []);
-  for (const id of targets) {
-    const doc = docs.find((d) => d.id === id);
-    if (!doc) continue;
-    let pageId = activity.get(id)?.pageId ?? pokePages.get(id);
-    if (!pageId) {
-      const ids = pageIds(await api.getContent(doc));
-      for (const candidate of ids) {
-        if (await api.getRmPage(doc, candidate)) {
-          pageId = candidate;
-          break;
-        }
+  const candidates = [...docs]
+    .filter((d) => !active.includes(d.id))
+    .sort((a, b) => Number(a.lastModified ?? 0) - Number(b.lastModified ?? 0));
+  let target = pokeTarget && docs.find((d) => d.id === pokeTarget?.docId);
+  if (target && active.includes(target.id) && candidates.length) target = undefined;
+  let pageId = pokeTarget?.pageId;
+  if (!target || !pageId) {
+    pokeTarget = undefined;
+    for (const d of [...candidates, ...docs.filter((x) => active.includes(x.id))]) {
+      const drawn = [...((await api.getRmPages(d)) as Map<string, Block>).keys()][0];
+      if (drawn) {
+        pokeTarget = { docId: d.id, pageId: drawn };
+        break;
       }
-      if (pageId) pokePages.set(id, pageId);
     }
-    const page = pageId ? ((await api.getRmPage(doc, pageId)) as Block) : undefined;
-    if (!page || !pageId) continue;
+    target = pokeTarget && docs.find((d) => d.id === pokeTarget?.docId);
+    pageId = pokeTarget?.pageId;
+  }
+  if (!target || !pageId) return;
+  const doc = target;
+  const id = doc.id;
+  {
+    const page = (await api.getRmPage(doc, pageId)) as Block;
+    if (!page) {
+      pokeTarget = undefined;
+      return;
+    }
     const ed = new PageEditor(page, authorUuid);
     const dot = ed.addLine({
       tool: 17,
