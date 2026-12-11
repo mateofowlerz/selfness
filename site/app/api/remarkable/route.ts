@@ -45,7 +45,7 @@ export async function POST(request: Request) {
         duplicate: true,
         title: result.title,
         folder: result.duplicate.folder,
-        message: `Already on your tablet: ${result.title} (in ${result.duplicate.folder})`,
+        message: `Already on your tablet: ${result.title} (in ${result.duplicate.folder})\nJust deleted it? The tablet may not have synced yet, so send again with --force.`,
       });
     if (preview)
       return new Response(Buffer.from(result.pdf), {
