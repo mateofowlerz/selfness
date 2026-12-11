@@ -197,3 +197,10 @@ export const isThrottle = (e: unknown) => /429|Too Many Requests/i.test(String((
 export function nextBackoff(prevMs: number) {
   return Math.min(prevMs ? prevMs * 2 : 30_000, 10 * 60_000);
 }
+
+export function inMargin(b: Box, words: Word[]) {
+  const w = b.x1 - b.x0;
+  const h = b.y1 - b.y0;
+  if (w > 80 && h < 15) return false;
+  return !words.some((t) => b.x0 < t.x1 - 2 && b.x1 > t.x0 + 2 && b.y0 < t.y1 - 2 && b.y1 > t.y0 + 2);
+}

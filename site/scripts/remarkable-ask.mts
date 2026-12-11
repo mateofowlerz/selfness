@@ -17,6 +17,7 @@ import {
   freeSlot,
   HALF,
   highlightBoxes,
+  inMargin,
   isHighlight,
   isSendMark,
   isThrottle,
@@ -32,6 +33,7 @@ import {
   reasonOf,
   union,
   visibleItems,
+  type Word,
 } from "../app/lib/remarkable/detect";
 import { PageEditor } from "../app/lib/remarkable/editor";
 import { stickyNote } from "../app/lib/remarkable/sticky";
@@ -362,24 +364,20 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
     const hlBoxes = highlightBoxes(triggers);
     const { questions, hl } = findQuestions(triggers, writing);
 
-    let targets: { id: string; anchor: Box }[];
-    let task: string;
-    if (questions.length) {
-      targets = questions.map((q) => ({ id: q.id, anchor: q.box }));
-      task = [
-        "The attached image shows the part of the page they're working on: the PDF, their highlights in green, and their handwriting in blue.",
-        `Each handwritten question is boxed in red and labeled ${questions.map((q) => q.id).join(", ")}. Each one is about the highlighted passage next to it.`,
-        `Answer each question. Return ONLY a JSON object mapping each label to its answer, like {${questions.map((q) => `"${q.id}": "..."`).join(", ")}}.`,
-        "If a label isn't a question (e.g. a plain note), explain the highlighted passage next to it instead.",
-      ].join("\n");
-    } else {
-      targets = passageList.map((p, i) => ({ id: `H${i + 1}`, anchor: p.box }));
-      task = [
-        "They wrote no question, so explain each highlighted passage in context:",
-        ...passageList.map((p, i) => `H${i + 1}: "${p.text}"`),
-        `Return ONLY a JSON object mapping each label to its explanation, like {${targets.map((t) => `"${t.id}": "..."`).join(", ")}}.`,
-      ].join("\n");
+    if (!questions.length) {
+      log(`p${pageNo}: no handwritten question in the margin, nothing to answer`);
+      return;
     }
+    const targets = questions.map((q) => ({ id: q.id, anchor: q.box }));
+    const task = [
+      "The attached image shows the part of the page they're working on: the PDF, their highlights in green, and their handwriting in blue.",
+      `Each handwritten question is boxed in red and labeled ${questions.map((q) => q.id).join(", ")}. Each one is about the highlighted passage next to it (if there is one) or the text beside it.`,
+      `Answer each question. Return ONLY a JSON object mapping each label to its answer, like {${questions.map((q) => `"${q.id}": "..."`).join(", ")}}.`,
+      "If a label isn't a question (e.g. a plain note), explain the highlighted passage next to it instead.",
+      ...(passageList.length
+        ? ["Highlighted text near the questions:", ...passageList.map((p) => `- "${p.text}"`)]
+        : []),
+    ].join("\n");
     log(`p${pageNo}: ${targets.length} target(s) [${targets.map((t) => t.id).join(", ")}]`);
     if (!targets.length) return;
 
@@ -445,6 +443,23 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
   }
 }
 
+const wordCache = new Map<string, Word[]>();
+async function wordsOf(doc: Entry, pageNo: number) {
+  const key = `${doc.id}/${pageNo}`;
+  const hit = wordCache.get(key);
+  if (hit) return hit;
+  const dir = mkdtempSync(join(tmpdir(), "rm-words-"));
+  try {
+    writeFileSync(join(dir, "doc.pdf"), await api.getPdf(doc));
+    const { words } = await pdfWords(join(dir, "doc.pdf"), pageNo);
+    if (wordCache.size > 200) wordCache.clear();
+    wordCache.set(key, words);
+    return words;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 type Job = { pageId: string; pageNo: number; triggers: Block[]; writing: Block[]; keys: string[] };
 
 async function processDoc(doc: Entry, commit: boolean) {
@@ -472,9 +487,11 @@ async function processDoc(doc: Entry, commit: boolean) {
       const x = boxOf(b);
       return done.some((d) => x.x0 < d.x1 - 4 && x.x1 > d.x0 + 4 && x.y0 < d.y1 - 4 && x.y1 > d.y0 + 4);
     };
-    const triggers = firstRun ? [] : fresh.filter((b: Block) => isHighlight(b) && !overlapsDone(b));
     const sendMarks = firstRun ? [] : fresh.filter(isSendMark);
-    if (!triggers.length && !sendMarks.length) {
+    const freshWriting = firstRun ? [] : fresh.filter(isWriting);
+    const words = freshWriting.length ? await wordsOf(doc, ids.indexOf(pageId) + 1) : [];
+    const writing = freshWriting.filter((b: Block) => inMargin(boxOf(b), words));
+    if (!writing.length) {
       const stale = fresh.filter(
         (b: Block) => now - (firstSeen.get(`${pageId}/${crdtKey(b.item.itemId)}`) ?? now) > QUESTION_WINDOW_MS,
       );
@@ -482,6 +499,12 @@ async function processDoc(doc: Entry, commit: boolean) {
       if (firstRun) docState.seen[pageId] = items.map((b: Block) => crdtKey(b.item.itemId));
       continue;
     }
+    const wb = writing.map(boxOf).reduce(union);
+    const triggers = items.filter((b: Block) => {
+      if (isOurs(page, b) || !isHighlight(b) || overlapsDone(b)) return false;
+      const x = boxOf(b);
+      return x.y1 > wb.y0 - 250 && x.y0 < wb.y1 + 250;
+    });
     pending = true;
     if (sendMarks.length) sendNow = true;
     for (const b of fresh) pendingItems.push(`${pageId}/${crdtKey(b.item.itemId)}`);
@@ -490,7 +513,7 @@ async function processDoc(doc: Entry, commit: boolean) {
       pageId,
       pageNo: ids.indexOf(pageId) + 1,
       triggers: [...triggers, ...sendMarks],
-      writing: fresh.filter(isWriting),
+      writing,
       keys: items.map((b: Block) => crdtKey(b.item.itemId)),
     });
   }
@@ -510,7 +533,7 @@ async function processDoc(doc: Entry, commit: boolean) {
       log(`"${doc.visibleName}": send mark, answering now`);
       return processDoc(doc, true);
     }
-    log(`"${doc.visibleName}": new green highlight, answering in ${QUIET_MS / 1000}s unless you tick ✓ in green`);
+    log(`"${doc.visibleName}": new note in the margin, answering in ${QUIET_MS / 1000}s unless you tick ✓ in green`);
     timers.set(
       doc.id,
       setTimeout(async () => {

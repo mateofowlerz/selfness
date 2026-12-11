@@ -7,6 +7,7 @@ import {
   type Block,
   boxOf,
   findQuestions,
+  inMargin,
   isHighlight,
   isSendMark,
   isWriting,
@@ -34,7 +35,7 @@ function userItems(page: { blocks: Block[] }) {
 function summarize(page: { blocks: Block[] }, words: Word[]) {
   const items = userItems(page);
   const triggers = [...items.filter(isHighlight), ...items.filter(isSendMark)];
-  const writing = items.filter(isWriting);
+  const writing = items.filter(isWriting).filter((b: Block) => inMargin(boxOf(b), words));
   const { questions } = findQuestions(triggers, writing);
   const col = noteColumn(words);
   return {
