@@ -43,6 +43,8 @@ function tex(src: string, displayMode: boolean) {
 
 type Doc = ReturnType<typeof parseHTML>["document"];
 
+const BLOCKS = "div, p, blockquote, ul, ol, li, h1, h2, h3, h4, h5, h6, figure, table, pre";
+
 function sidenotes(document: Doc, root: Element) {
   const bodies = new Map<string, Element>();
   for (const li of root.querySelectorAll("li.footnote-item[id], ol.footnotes li[id]")) bodies.set(li.id, li);
@@ -56,14 +58,24 @@ function sidenotes(document: Doc, root: Element) {
     const body = bodies.get((a.getAttribute("href") ?? "").slice(1));
     if (!body) continue;
     count++;
-    for (const back of body.querySelectorAll('a[href^="#fnref"], a.footnote-number')) back.remove();
+    for (const back of body.querySelectorAll('.footnote-back-link, a[href^="#fnref"], a.footnote-number')) back.remove();
     const label = (a.textContent ?? "").replace(/[[\]\s]/g, "") || String(count);
-    const parts = [...body.childNodes].map((c) =>
+    const content = body.querySelector(".footnote-content") ?? body;
+    const parts = [...content.childNodes].map((c) =>
       (c as Element).tagName === "P" ? (c as Element).innerHTML : ((c as Element).outerHTML ?? c.textContent ?? ""),
     );
     const note = document.createElement("span");
     note.setAttribute("class", "sidenote");
-    note.innerHTML = `<b>${label}</b> ${parts.join(" ").trim()}`;
+    note.innerHTML = `<b>${label}</b> ${parts.join(" ").replace(/&nbsp;|&#160;|&#xa0;|\u00a0/gi, " ").trim()}`;
+    for (
+      let block = note.querySelector(BLOCKS);
+      block;
+      block = note.querySelector(BLOCKS)
+    ) {
+      const span = document.createElement("span");
+      span.innerHTML = `${block.innerHTML} `;
+      block.replaceWith(span);
+    }
     const anchor = a.parentElement?.tagName === "SUP" ? a.parentElement : a;
     const ref = document.createElement("sup");
     ref.setAttribute("class", "sidenote-ref");
