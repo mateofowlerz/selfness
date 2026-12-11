@@ -12,7 +12,14 @@ export const visibleNameOf = (name: string) =>
 async function client() {
   const token = process.env.REMARKABLE_DEVICE_TOKEN;
   if (!token) throw new Error("REMARKABLE_DEVICE_TOKEN is not set");
-  return remarkable(token);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await remarkable(token);
+    } catch (err) {
+      if (attempt >= 3) throw err;
+      await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+    }
+  }
 }
 
 export async function findExisting(name: string) {
