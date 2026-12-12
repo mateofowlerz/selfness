@@ -18,6 +18,7 @@ import {
   HALF,
   highlightBoxes,
   inMargin,
+  isCite,
   isHighlight,
   isSendMark,
   isThrottle,
@@ -58,7 +59,25 @@ type DocState = {
   acks?: Record<string, Ack>;
 };
 type Retry = { attempts: number; nextAt: number; error: string };
-type State = { docs: Record<string, DocState>; retries?: Record<string, Retry>; parked?: Record<string, string> };
+type Cite = {
+  docId: string;
+  pageId: string;
+  pageNo: number;
+  keys: string[];
+  text: string;
+  box: Box;
+  dueAt: number;
+  attempts: number;
+  error?: string;
+};
+type State = {
+  docs: Record<string, DocState>;
+  retries?: Record<string, Retry>;
+  parked?: Record<string, string>;
+  cites?: Record<string, Cite>;
+  cited?: Record<string, string[]>;
+  citeBaseline?: { done: boolean; docs: string[] };
+};
 function loadState(): State | null {
   for (const f of [STATE_FILE, `${STATE_FILE}.bak`]) {
     if (!existsSync(f)) continue;
@@ -135,6 +154,7 @@ setInterval(() => {
     renewSession("scheduled").catch((err) => log("renew failed", err?.message ?? err));
 }, 10 * 60_000);
 const authorUuid = cfg("author-uuid", "REMARKABLE_AUTHOR_UUID").toLowerCase();
+const sendToken = cfg("token", "REMARKABLE_SEND_TOKEN");
 
 const firstSeen = new Map<string, number>();
 const inflight = new Set<string>();
@@ -210,14 +230,24 @@ async function pageImage(
   writeFileSync(join(dir, "page.png"), png);
 }
 
-async function askClaude(dir: string, prompt: string) {
-  const image = readFileSync(join(dir, "page.png")).toString("base64");
+async function askClaude(dir: string, prompt: string, { image = true, timeout = 240_000 } = {}) {
   const message = {
     type: "user",
     message: {
       role: "user",
       content: [
-        { type: "image", source: { type: "base64", media_type: "image/png", data: image } },
+        ...(image
+          ? [
+              {
+                type: "image",
+                source: {
+                  type: "base64",
+                  media_type: "image/png",
+                  data: readFileSync(join(dir, "page.png")).toString("base64"),
+                },
+              },
+            ]
+          : []),
         { type: "text", text: prompt },
       ],
     },
@@ -243,7 +273,7 @@ async function askClaude(dir: string, prompt: string) {
       "--allowedTools",
       "WebSearch,WebFetch",
     ],
-    { cwd: dir, timeout: 240_000, maxBuffer: 16 << 20, env: { ...process.env, ANTHROPIC_API_KEY: "" } },
+    { cwd: dir, timeout, maxBuffer: 16 << 20, env: { ...process.env, ANTHROPIC_API_KEY: "" } },
   );
   const out: string[] = [];
   const errOut: string[] = [];
@@ -487,6 +517,7 @@ async function processDoc(doc: Entry, commit: boolean) {
       const x = boxOf(b);
       return done.some((d) => x.x0 < d.x1 - 4 && x.x1 > d.x0 + 4 && x.y0 < d.y1 - 4 && x.y1 > d.y0 + 4);
     };
+    if (!firstRun && state.citeBaseline?.done) await queueCites(doc, pageId, ids.indexOf(pageId) + 1, fresh);
     const sendMarks = firstRun ? [] : fresh.filter(isSendMark);
     const freshWriting = firstRun ? [] : fresh.filter(isWriting);
     const words = freshWriting.length ? await wordsOf(doc, ids.indexOf(pageId) + 1) : [];
@@ -601,6 +632,198 @@ async function processDoc(doc: Entry, commit: boolean) {
     await setAck(doc.id, job.pageId, ack, text, { x0: 0, y0: ack.range[0], x1: 0, y1: ack.range[0] }, []).catch((e) =>
       log("failure note failed", (e as Error)?.message ?? e),
     );
+  }
+}
+
+const CITE_QUIET_MS = Number(process.env.CITE_QUIET_MS ?? 60_000);
+const CITE_BACKOFF_MIN = [2, 10, 30, 60];
+const SEND_ENDPOINT = process.env.RMSEND_ENDPOINT ?? "https://mateofowler.com/api/remarkable";
+
+async function queueCites(doc: Entry, pageId: string, pageNo: number, fresh: Block[]) {
+  const done = new Set(state.cited?.[doc.id] ?? []);
+  const pinks = fresh.filter((b) => isCite(b) && !done.has(crdtKey(b.item.itemId)));
+  if (!pinks.length) return;
+  const needWords = pinks.some((b) => b.type !== "sceneGlyphItem");
+  const words = needWords ? await wordsOf(doc, pageNo) : [];
+  const textOf = (b: Block) => {
+    if (b.type === "sceneGlyphItem") return String(b.item.value.text ?? "");
+    const x = boxOf(b);
+    return words
+      .filter((w) => w.y1 > x.y0 - 10 && w.y0 < x.y1 + 10 && w.x1 > x.x0 && w.x0 < x.x1)
+      .map((w) => w.text)
+      .join(" ");
+  };
+  state.cites ??= {};
+  state.cited ??= {};
+  const now = Date.now();
+  for (const b of pinks.sort((a, c) => boxOf(a).y0 - boxOf(c).y0)) {
+    const key = crdtKey(b.item.itemId);
+    const box = boxOf(b);
+    const near = Object.entries(state.cites).find(
+      ([id, c]) =>
+        c.docId === doc.id &&
+        c.pageId === pageId &&
+        !citing.has(id) &&
+        c.attempts === 0 &&
+        box.y0 < c.box.y1 + 60 &&
+        box.y1 > c.box.y0 - 60,
+    );
+    if (near) {
+      const c = near[1];
+      c.keys.push(key);
+      c.text = `${c.text} ${textOf(b)}`.trim();
+      c.box = union(c.box, box);
+      c.dueAt = now + CITE_QUIET_MS;
+    } else {
+      state.cites[`${doc.id}/${pageId}/${key}`] = {
+        docId: doc.id,
+        pageId,
+        pageNo,
+        keys: [key],
+        text: textOf(b),
+        box,
+        dueAt: now + CITE_QUIET_MS,
+        attempts: 0,
+      };
+    }
+    state.cited[doc.id] = [...(state.cited[doc.id] ?? []), key];
+  }
+  save();
+  log(`"${doc.visibleName}" p${pageNo}: pink citation highlight, fetching it in ${CITE_QUIET_MS / 1000}s`);
+}
+
+async function citeBaseline() {
+  state.citeBaseline ??= { done: false, docs: [] };
+  if (state.citeBaseline.done) return;
+  const recent = Date.now() - 6 * 60 * 60_000;
+  const items = await api.listItems(true);
+  const docs = items.filter(
+    (i) => i.type === "DocumentType" && i.fileType === "pdf" && i.parent !== "trash" && inLane(i.visibleName),
+  );
+  for (const doc of docs) {
+    if (state.citeBaseline.docs.includes(doc.id)) continue;
+    if (Number(doc.lastModified ?? 0) > recent) {
+      if (state.docs[doc.id]) state.docs[doc.id].hash = "";
+    } else {
+      for (;;) {
+        try {
+          await new Promise((r) => setTimeout(r, 1500));
+          const pages = (await api.getRmPages(doc)) as Map<string, Block>;
+          const keys = [...pages.values()].flatMap((p) =>
+            visibleItems(p)
+              .filter(isCite)
+              .map((b: Block) => crdtKey(b.item.itemId)),
+          );
+          if (keys.length) {
+            state.cited ??= {};
+            state.cited[doc.id] = [...(state.cited[doc.id] ?? []), ...keys];
+          }
+          break;
+        } catch (e) {
+          if (!isThrottle(e)) throw e;
+          noteThrottle("cite baseline");
+          await new Promise((r) => setTimeout(r, 60_000));
+        }
+      }
+    }
+    state.citeBaseline.docs.push(doc.id);
+    save();
+  }
+  state.citeBaseline = { done: true, docs: [] };
+  save();
+  log("pink citation baseline recorded");
+  await scan();
+}
+
+const citing = new Set<string>();
+async function resolveCite(id: string, c: Cite) {
+  const doc = (await api.listItems(true)).find((i) => i.id === c.docId);
+  if (!doc || doc.parent === "trash") {
+    delete state.cites?.[id];
+    save();
+    return;
+  }
+  log(`fetching pink citation on "${doc.visibleName}" p${c.pageNo}: "${c.text}"`);
+  const dir = mkdtempSync(join(tmpdir(), "rm-cite-"));
+  let note: string;
+  try {
+    const pdfPath = join(dir, "doc.pdf");
+    writeFileSync(pdfPath, await api.getPdf(doc));
+    await run("pdftotext", [pdfPath, join(dir, "full.txt")]);
+    await run("pdftotext", ["-f", String(c.pageNo), "-l", String(c.pageNo), pdfPath, join(dir, "page.txt")]);
+    const full = readFileSync(join(dir, "full.txt"), "utf8").slice(0, 300_000);
+    const pageText = readFileSync(join(dir, "page.txt"), "utf8");
+    const prompt = [
+      `A reader is reading "${doc.visibleName}" on an e-ink tablet. On page ${c.pageNo} they highlighted this in pink, which means "get me the work this cites": "${c.text}"`,
+      `FULL DOCUMENT TEXT (including footnotes and references):\n"""\n${full}\n"""`,
+      `TEXT OF PAGE ${c.pageNo}:\n"""\n${pageText}\n"""`,
+      "1. Work out exactly which work the highlight cites. It may be a citation marker like [12] or (Smith et al., 2023), a footnote number, a reference-list entry, or a title mentioned in the text. Resolve it through the document's references or footnotes.",
+      "2. Find the best link to read that work in full. Use WebSearch and check the link with WebFetch. Prefer, in order: the arxiv.org/abs page; the LessWrong / Alignment Forum post; an open full-text page or PDF (author site, OpenReview, ACL Anthology, PMC); the publisher or DOI page. Never return a search-results page.",
+      'Finish with ONLY a JSON object: {"title": "<the work\'s title>", "url": "<link>"}. If you can\'t identify or find it, return {"error": "<under 15 words why>"}.',
+    ].join("\n\n");
+    const t0 = Date.now();
+    const reply = await askClaude(dir, prompt, { image: false, timeout: 600_000 });
+    log(`claude took ${((Date.now() - t0) / 1000).toFixed(1)}s: ${JSON.stringify(reply)}`);
+    status.lastClaudeOk = Date.now();
+    if (reply.url && /^https?:\/\//.test(reply.url)) {
+      const res = await fetch(SEND_ENDPOINT, {
+        method: "POST",
+        headers: { authorization: `Bearer ${sendToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ url: reply.url }),
+        signal: AbortSignal.timeout(240_000),
+      });
+      const body = (await res.json().catch(() => ({}))) as Record<string, string | boolean>;
+      if (body.duplicate) note = `Already on your tablet: ${body.title} (in ${body.folder})`;
+      else if (body.ok) note = `Sent to your tablet: ${body.title}${body.folder ? ` (in ${body.folder})` : ""}`;
+      else throw new Error(`send failed: ${String(body.error ?? res.status).slice(0, 80)}`);
+      log(`  ${note}`);
+    } else {
+      note = `(!) Couldn't find this citation: ${reply.error ?? "no link found"}`;
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const words = await wordsOf(doc, c.pageNo);
+  await editNotes(doc.id, c.pageId, noteColumn(words), [{ text: note, anchor: c.box }], marginText(words));
+  delete state.cites?.[id];
+  save();
+}
+
+async function citeDue() {
+  if (citing.size || throttled()) return;
+  const due = Object.entries(state.cites ?? {}).find(([, c]) => c.dueAt <= Date.now());
+  if (!due) return;
+  const [id, c] = due;
+  citing.add(id);
+  try {
+    await resolveCite(id, c);
+  } catch (e) {
+    const reason = reasonOf(e);
+    c.attempts++;
+    c.error = reason;
+    log(`pink citation failed (attempt ${c.attempts}): ${(e as Error)?.message ?? e}`);
+    if (isThrottle(e)) noteThrottle("cite");
+    if (c.attempts > CITE_BACKOFF_MIN.length) {
+      log(`GAVE UP on pink citation "${c.text}"`);
+      delete state.cites?.[id];
+      save();
+      const doc = (await api.listItems(true).catch(() => [])).find((i) => i.id === c.docId);
+      if (doc) {
+        const words = await wordsOf(doc, c.pageNo);
+        await editNotes(
+          doc.id,
+          c.pageId,
+          noteColumn(words),
+          [{ text: `(!) Couldn't fetch this citation: ${reason}`, anchor: c.box }],
+          marginText(words),
+        ).catch((err) => log("cite failure note failed", (err as Error)?.message ?? err));
+      }
+    } else {
+      c.dueAt = Date.now() + CITE_BACKOFF_MIN[c.attempts - 1] * 60_000;
+      save();
+    }
+  } finally {
+    citing.delete(id);
   }
 }
 
@@ -794,12 +1017,17 @@ log(`version ${VERSION} lane ${LANE}`);
 log(firstRun ? "baseline recorded; watching for green highlights" : "watching for green highlights");
 setInterval(() => scan().catch((e) => onError("poll", e)), 120_000);
 setInterval(() => retryDue().catch((e) => onError("retry", e)), 20_000);
+setInterval(() => citeDue().catch((e) => onError("cite", e)), 20_000);
+if (!firstRun) citeBaseline().catch((e) => onError("cite baseline", e));
+else state.citeBaseline = { done: true, docs: [] };
+
 setTimeout(claudeCanary, 20_000);
 setInterval(claudeCanary, 6 * 60 * 60_000);
 setInterval(() => {
   const s = {
     ...status,
     retries: Object.keys(state.retries ?? {}).length,
+    cites: Object.keys(state.cites ?? {}).length,
     parked: Object.keys(state.parked ?? {}).length,
     throttled: throttled(),
   };

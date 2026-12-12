@@ -42,6 +42,20 @@ export const isHighlight = (b: Block) =>
   (b.type === "sceneGlyphItem" || HIGHLIGHTER.includes(b.item.value.tool)) &&
   isGreen(b.item.value.color, b.item.value.colorRgba);
 
+export function isPink(color: number, rgba?: number) {
+  if (rgba !== undefined && rgba !== 0) {
+    const r = (rgba >> 16) & 0xff;
+    const g = (rgba >> 8) & 0xff;
+    const b = rgba & 0xff;
+    if (r || g || b) return r > g + 40 && b > g + 10;
+  }
+  return color === 5 || color === 12;
+}
+
+export const isCite = (b: Block) =>
+  (b.type === "sceneGlyphItem" || HIGHLIGHTER.includes(b.item.value.tool)) &&
+  isPink(b.item.value.color, b.item.value.colorRgba);
+
 export const isWriting = (b: Block) =>
   b.type === "sceneLineItem" && !NOT_WRITING.includes(b.item.value.tool) && !isSendMark(b);
 
