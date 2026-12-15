@@ -1,3 +1,4 @@
+import { parseHTML } from "linkedom";
 import type { Article } from "./extract";
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -8,6 +9,7 @@ const CSS = `
 .sidenote { float: right; clear: right; width: 27mm; margin: 0.15em -32mm 0.5em 0; font-family: "Inter", sans-serif; font-size: 6.6pt; line-height: 1.3; color: #111; text-align: left; hyphens: auto; font-style: normal; font-weight: normal; }
 .sidenote p { margin: 0 0 0.3em; text-align: left; }
 .sidenote b { font-weight: 600; }
+.linknote { color: #444; font-size: 6pt; overflow-wrap: anywhere; hyphens: none; }
 .sidenote-ref { font-family: "Inter", sans-serif; font-size: 0.7em; font-weight: 600; }
 html { font-family: "Literata", "Noto Serif", "Noto Sans Math", "Noto Sans Symbols 2", "Noto Sans Symbols", Georgia, serif; font-size: 10.5pt; line-height: 1.45; color: #000; -webkit-print-color-adjust: exact; }
 body { margin: 0 32mm 0 0; hyphens: auto; text-rendering: optimizeLegibility; font-variant-ligatures: common-ligatures; }
@@ -44,6 +46,44 @@ sup, sub { line-height: 0; }
 .captioned-image-container { margin: 1em 0; }
 `;
 
+export function shortLink(href: string) {
+  let u: URL;
+  try {
+    u = new URL(href);
+  } catch {
+    return href;
+  }
+  const host = u.hostname.replace(/^www\./, "");
+  const parts = u.pathname.split("/").filter(Boolean);
+  if (/(^|\.)(lesswrong\.com|alignmentforum\.org|greaterwrong\.com)$/.test(host) && parts[0] === "posts" && parts[2])
+    return `${host} › ${parts[2].replace(/-/g, " ")}`;
+  if (/(^|\.)arxiv\.org$/.test(host) && parts[1]) return `arxiv.org › ${parts[1].replace(/\.pdf$/, "")}`;
+  if (/wikipedia\.org$/.test(host) && parts[0] === "wiki" && parts[1])
+    return `Wikipedia › ${decodeURIComponent(parts[1]).replace(/_/g, " ")}`;
+  if (host.endsWith("substack.com") && parts[0] === "p" && parts[1]) return `${host} › ${parts[1].replace(/-/g, " ")}`;
+  const path = decodeURIComponent(u.pathname.replace(/\/$/, ""));
+  const full = `${host}${path}`;
+  return full.length > 60 ? `${full.slice(0, 59)}…` : full;
+}
+
+function linkNotes(html: string) {
+  const { document } = parseHTML(`<!doctype html><html><body><main>${html}</main></body></html>`);
+  const root = document.querySelector("main");
+  if (!root) return html;
+  for (const a of root.querySelectorAll("a[href]")) {
+    const href = a.getAttribute("href") ?? "";
+    if (!/^https?:\/\//.test(href)) continue;
+    if (a.closest(".sidenote, .sidenote-ref, figcaption, .footnotes, .ltx_bibliography")) continue;
+    const text = (a.textContent ?? "").trim();
+    if (!text || a.querySelector("img") || href.replace(/\/$/, "").endsWith(text.replace(/\/$/, ""))) continue;
+    const note = document.createElement("span");
+    note.setAttribute("class", "sidenote linknote");
+    note.textContent = `↗ ${shortLink(href)}`;
+    a.after(note);
+  }
+  return root.innerHTML;
+}
+
 export function articleHtml(a: Article) {
   const date = a.date
     ? new Date(a.date).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })
@@ -57,7 +97,7 @@ export function articleHtml(a: Article) {
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,700;1,7..72,400&family=Inter:wght@400;600&family=JetBrains+Mono&family=Noto+Serif:ital,wght@0,400;0,700;1,400&family=Noto+Sans+Math&family=Noto+Sans+Symbols+2&family=Noto+Sans+Symbols&display=block">
 <style>${CSS}</style></head><body>
 <header><h1>${esc(a.title)}</h1><div class="meta">${meta}<br><a href="${esc(a.url)}">${esc(a.url)}</a></div></header>
-<main>${a.html}</main></body></html>`;
+<main>${linkNotes(a.html)}</main></body></html>`;
 }
 
 async function launch() {
