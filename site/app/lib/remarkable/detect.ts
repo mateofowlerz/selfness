@@ -218,3 +218,11 @@ export function inMargin(b: Box, words: Word[]) {
   if (w > 80 && h < 15) return false;
   return !words.some((t) => b.x0 < t.x1 - 2 && b.x1 > t.x0 + 2 && b.y0 < t.y1 - 2 && b.y1 > t.y0 + 2);
 }
+
+export function checkedWriting(writing: Block[], marks: Block[], reach = 300) {
+  const checks = marks.map(boxOf);
+  return writing.filter((w) => {
+    const x = boxOf(w);
+    return checks.some((c) => x.y1 > c.y0 - reach && x.y0 < c.y1 + reach);
+  });
+}

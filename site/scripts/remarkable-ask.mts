@@ -12,6 +12,7 @@ import {
   type Block,
   type Box,
   boxOf,
+  checkedWriting,
   type Column,
   findQuestions,
   freeSlot,
@@ -44,7 +45,6 @@ const HOME = process.env.HOME as string;
 const CFG = process.env.RM_CONFIG_DIR ?? join(HOME, ".config/rmsend");
 const STATE_FILE = process.env.RM_STATE_FILE ?? join(CFG, "ask-state.json");
 const CLAUDE = process.env.CLAUDE_BIN ?? "claude";
-const QUIET_MS = Number(process.env.QUIET_MS ?? 60_000);
 const QUESTION_WINDOW_MS = 20 * 60_000;
 
 const cfg = (f: string, env: string) => process.env[env]?.trim() || readFileSync(join(CFG, f), "utf8").trim();
@@ -159,13 +159,6 @@ const sendToken = cfg("token", "REMARKABLE_SEND_TOKEN");
 const firstSeen = new Map<string, number>();
 const inflight = new Set<string>();
 const BACKOFF_MIN = [1, 2, 5, 15, 30, 60];
-const POKE_MS = Number(process.env.POKE_MS ?? 10_000);
-const ACTIVE_MS = 30 * 60_000;
-const IDLE_POKE_MS = 60_000;
-let lastIdlePoke = 0;
-const activity = new Map<string, { at: number; pageId?: string }>();
-let pokeTarget: { docId: string; pageId: string } | undefined;
-const timers = new Map<string, NodeJS.Timeout>();
 const pendingKeys = new Map<string, string>();
 
 function isOurs(page: { blocks: Block[] }, b: Block) {
@@ -413,10 +406,6 @@ async function answerPage(doc: Entry, pageId: string, pageNo: number, triggers: 
 
     const col = noteColumn(words);
     const avoid = [...questions.map((q) => q.box), ...marginText(words)];
-    if (!process.env.DRY)
-      await setAck(doc.id, pageId, col, "Claude is thinking...", targets[0].anchor, avoid).catch((e) =>
-        log("ack failed", (e as Error)?.message ?? e),
-      );
 
     const crop = [...questions.map((q) => q.box), hl].reduce(union);
     await pageImage(
@@ -502,13 +491,11 @@ async function processDoc(doc: Entry, commit: boolean) {
   const now = Date.now();
   const jobs: Job[] = [];
   let pending = false;
-  let sendNow = false;
   const pendingItems: string[] = [];
   for (const [pageId, page] of pages) {
     const seen = new Set(docState.seen[pageId] ?? []);
     const items = visibleItems(page);
     const fresh = items.filter((b: Block) => !seen.has(crdtKey(b.item.itemId)) && !isOurs(page, b));
-    if (fresh.length && !firstRun) activity.set(doc.id, { at: now, pageId });
     for (const b of fresh)
       if (!firstSeen.has(`${pageId}/${crdtKey(b.item.itemId)}`))
         firstSeen.set(`${pageId}/${crdtKey(b.item.itemId)}`, now);
@@ -530,22 +517,25 @@ async function processDoc(doc: Entry, commit: boolean) {
       if (firstRun) docState.seen[pageId] = items.map((b: Block) => crdtKey(b.item.itemId));
       continue;
     }
-    const wb = writing.map(boxOf).reduce(union);
+    const checked = checkedWriting(writing, sendMarks);
+    if (!checked.length) continue;
+    const wb = checked.map(boxOf).reduce(union);
     const triggers = items.filter((b: Block) => {
       if (isOurs(page, b) || !isHighlight(b) || overlapsDone(b)) return false;
       const x = boxOf(b);
       return x.y1 > wb.y0 - 250 && x.y0 < wb.y1 + 250;
     });
     pending = true;
-    if (sendMarks.length) sendNow = true;
     for (const b of fresh) pendingItems.push(`${pageId}/${crdtKey(b.item.itemId)}`);
     if (!commit) continue;
     jobs.push({
       pageId,
       pageNo: ids.indexOf(pageId) + 1,
       triggers: [...triggers, ...sendMarks],
-      writing,
-      keys: items.map((b: Block) => crdtKey(b.item.itemId)),
+      writing: checked,
+      keys: items
+        .filter((b: Block) => !writing.includes(b) || checked.includes(b))
+        .map((b: Block) => crdtKey(b.item.itemId)),
     });
   }
   if (!pending || commit) docState.hash = doc.hash;
@@ -554,30 +544,10 @@ async function processDoc(doc: Entry, commit: boolean) {
     const key = pendingItems.sort().join(",");
     const unchanged = pendingKeys.get(doc.id) === key;
     if (state.retries?.[doc.id] && unchanged) return;
-    if (state.parked?.[doc.id] && !sendNow) return;
-    if (!sendNow && timers.has(doc.id) && unchanged) return;
     pendingKeys.set(doc.id, key);
-    clearTimeout(timers.get(doc.id));
-    timers.delete(doc.id);
-    if (sendNow) {
-      if (state.parked) delete state.parked[doc.id];
-      log(`"${doc.visibleName}": send mark, answering now`);
-      return processDoc(doc, true);
-    }
-    log(`"${doc.visibleName}": new note in the margin, answering in ${QUIET_MS / 1000}s unless you tick ✓ in green`);
-    timers.set(
-      doc.id,
-      setTimeout(async () => {
-        timers.delete(doc.id);
-        try {
-          const latest = (await api.listItems(true)).find((i) => i.id === doc.id);
-          if (latest) await processDoc(latest, true);
-        } catch (e) {
-          await onError("process", e);
-        }
-      }, QUIET_MS),
-    );
-    return;
+    if (state.parked) delete state.parked[doc.id];
+    log(`"${doc.visibleName}": green check next to a note, answering now`);
+    return processDoc(doc, true);
   }
   if (!commit || !jobs.length) return;
   inflight.add(doc.id);
@@ -624,14 +594,21 @@ async function processDoc(doc: Entry, commit: boolean) {
   }
   save();
   for (const { job } of failures) {
-    const ack = docState.acks?.[job.pageId];
-    if (!ack) continue;
+    if (attempts > 1 && !giveUp) continue;
     const text = giveUp
       ? `(!) Claude couldn't answer: ${reason}. Tick a green check to try again.`
-      : `(!) Claude couldn't answer yet: ${reason}. Retrying in ${BACKOFF_MIN[attempts - 1]} min.`;
-    await setAck(doc.id, job.pageId, ack, text, { x0: 0, y0: ack.range[0], x1: 0, y1: ack.range[0] }, []).catch((e) =>
-      log("failure note failed", (e as Error)?.message ?? e),
-    );
+      : `(!) Claude couldn't answer yet: ${reason}. It will keep retrying.`;
+    try {
+      const ack = docState.acks?.[job.pageId];
+      if (ack) {
+        await setAck(doc.id, job.pageId, ack, text, { x0: 0, y0: ack.range[0], x1: 0, y1: ack.range[0] }, []);
+      } else {
+        const words = await wordsOf(doc, job.pageNo);
+        await setAck(doc.id, job.pageId, noteColumn(words), text, job.writing.map(boxOf).reduce(union), marginText(words));
+      }
+    } catch (e) {
+      log("failure note failed", (e as Error)?.message ?? e);
+    }
   }
 }
 
@@ -850,84 +827,12 @@ async function retryDue() {
   }
 }
 
-async function poke() {
-  const now = Date.now();
-  const items = await api.listItems(true);
-  cloudOk();
-  const docs = items.filter(
-    (i): i is Extract<Entry, { type: "DocumentType" }> =>
-      i.type === "DocumentType" && i.fileType === "pdf" && i.parent !== "trash" && inLane(i.visibleName),
-  );
-  const active = [...activity].filter(([, a]) => now - a.at < ACTIVE_MS).map(([id]) => id);
-  if (!active.length && now - lastIdlePoke < IDLE_POKE_MS) return;
-  if (!active.length) lastIdlePoke = now;
-  const candidates = [...docs]
-    .filter((d) => !active.includes(d.id))
-    .sort((a, b) => Number(a.lastModified ?? 0) - Number(b.lastModified ?? 0));
-  let target = pokeTarget && docs.find((d) => d.id === pokeTarget?.docId);
-  if (target && active.includes(target.id) && candidates.length) target = undefined;
-  let pageId = pokeTarget?.pageId;
-  if (!target || !pageId) {
-    pokeTarget = undefined;
-    for (const d of [...candidates, ...docs.filter((x) => active.includes(x.id))]) {
-      const drawn = [...((await api.getRmPages(d)) as Map<string, Block>).keys()][0];
-      if (drawn) {
-        pokeTarget = { docId: d.id, pageId: drawn };
-        break;
-      }
-    }
-    target = pokeTarget && docs.find((d) => d.id === pokeTarget?.docId);
-    pageId = pokeTarget?.pageId;
-  }
-  if (!target || !pageId) return;
-  const doc = target;
-  const page = (await api.getRmPage(doc, pageId)) as Block;
-  if (!page) {
-    pokeTarget = undefined;
-    return;
-  }
-  const ed = new PageEditor(page, authorUuid);
-  const dot = ed.addLine({
-    tool: 17,
-    color: 0,
-    thicknessScale: 1,
-    startingLength: 0,
-    points: [
-      { x: 0, y: 0, speed: 0, width: 1, direction: 0, pressure: 0 },
-      { x: 1, y: 0, speed: 0, width: 1, direction: 0, pressure: 0 },
-    ],
-  });
-  ed.deleteLines((b: Block) => crdtKey(b.item.itemId) === crdtKey(dot));
-  const ref = await api.putRmPage(doc, pageId, ed.scene() as Block);
-  const st = state.docs[doc.id];
-  if (st && st.hash === doc.hash) {
-    st.hash = ref.hash;
-    st.seen[pageId] = [...(st.seen[pageId] ?? []), crdtKey(dot)];
-    save();
-  }
-}
-
 const withTimeout = <T,>(p: Promise<T>, ms: number, what: string) =>
   Promise.race([
     p,
     new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`${what} timed out after ${ms / 1000}s`)), ms)),
   ]);
 
-let poking = false;
-setInterval(async () => {
-  if (poking || scanning || throttled()) return;
-  poking = true;
-  try {
-    await withTimeout(poke(), 120_000, "poke");
-  } catch (e) {
-    if (isThrottle(e)) noteThrottle("poke");
-    else if (isAuthError(e)) await onError("poke", e);
-    else if (!(e instanceof GenerationError || e instanceof HashNotFoundError))
-      log("poke error", (e as Error)?.message ?? e);
-  } finally {
-    poking = false;
-  }
-}, POKE_MS);
 
 let lastScanOk = Date.now();
 setInterval(() => {

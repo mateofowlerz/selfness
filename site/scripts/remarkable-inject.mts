@@ -1,5 +1,5 @@
 // Copies the reader's strokes from a captured page onto a [test] document page, as if drawn on the tablet.
-// usage: tsx scripts/remarkable-inject.mts <fixture name> <test doc id> <page no> [--only-highlight]
+// usage: tsx scripts/remarkable-inject.mts <fixture name> <test doc id> <page no> [--only-highlight | --no-check | --only-check]
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -16,7 +16,9 @@ const authors: Map<number, string> = src.blocks.find((b: Block) => b.type === "a
 const strokes = visibleItems(src).filter(
   (b: Block) =>
     authors.get(b.item.itemId.authorId)?.toLowerCase() !== author &&
-    (isHighlight(b) || (flag !== "--only-highlight" && (isWriting(b) || isSendMark(b)))),
+    (flag === "--only-check"
+      ? isSendMark(b)
+      : isHighlight(b) || (flag !== "--only-highlight" && (isWriting(b) || (flag !== "--no-check" && isSendMark(b))))),
 );
 
 const api = await remarkable(readFileSync(join(CFG, "device-token"), "utf8").trim());
