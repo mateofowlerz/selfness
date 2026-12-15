@@ -1,5 +1,6 @@
 import { parseHTML } from "linkedom";
 import type { Article } from "./extract";
+import { linkTitles } from "./links";
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
@@ -66,25 +67,40 @@ export function shortLink(href: string) {
   return full.length > 60 ? `${full.slice(0, 59)}…` : full;
 }
 
-function linkNotes(html: string) {
+function linkHrefs(html: string) {
+  return [...html.matchAll(/<a\b[^>]*\bhref="(https?:\/\/[^"]+)"/gi)].map((m) => m[1].replace(/&amp;/g, "&"));
+}
+
+function linkNotes(html: string, titles?: Map<string, string>) {
   const { document } = parseHTML(`<!doctype html><html><body><main>${html}</main></body></html>`);
   const root = document.querySelector("main");
   if (!root) return html;
+  let lastLabel = "";
   for (const a of root.querySelectorAll("a[href]")) {
     const href = a.getAttribute("href") ?? "";
     if (!/^https?:\/\//.test(href)) continue;
     if (a.closest(".sidenote, .sidenote-ref, figcaption, .footnotes, .ltx_bibliography")) continue;
     const text = (a.textContent ?? "").trim();
     if (!text || a.querySelector("img") || href.replace(/\/$/, "").endsWith(text.replace(/\/$/, ""))) continue;
+    const block = a.closest("p, li, blockquote, td, h1, h2, h3, h4, h5, h6") ?? root;
+    const cited: Set<string> = ((block as unknown as { __cited?: Set<string> }).__cited ??= new Set());
+    let key = href;
+    try {
+      key = new URL(href).href;
+    } catch {}
+    const label = titles?.get(key) ?? shortLink(href);
+    if (cited.has(label) || label === lastLabel) continue;
+    cited.add(label);
+    lastLabel = label;
     const note = document.createElement("span");
     note.setAttribute("class", "sidenote linknote");
-    note.textContent = `↗ ${shortLink(href)}`;
+    note.textContent = `↗ ${label}`;
     a.after(note);
   }
   return root.innerHTML;
 }
 
-export function articleHtml(a: Article) {
+export function articleHtml(a: Article, titles?: Map<string, string>) {
   const date = a.date
     ? new Date(a.date).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })
     : "";
@@ -97,7 +113,7 @@ export function articleHtml(a: Article) {
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,700;1,7..72,400&family=Inter:wght@400;600&family=JetBrains+Mono&family=Noto+Serif:ital,wght@0,400;0,700;1,400&family=Noto+Sans+Math&family=Noto+Sans+Symbols+2&family=Noto+Sans+Symbols&display=block">
 <style>${CSS}</style></head><body>
 <header><h1>${esc(a.title)}</h1><div class="meta">${meta}<br><a href="${esc(a.url)}">${esc(a.url)}</a></div></header>
-<main>${linkNotes(a.html)}</main></body></html>`;
+<main>${linkNotes(a.html, titles)}</main></body></html>`;
 }
 
 async function launch() {
@@ -119,7 +135,7 @@ export async function renderPdf(a: Article) {
     await page.setUserAgent(
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0 Safari/537.36",
     );
-    await page.setContent(articleHtml(a), { waitUntil: "load", timeout: 45_000 }).catch(() => {});
+    await page.setContent(articleHtml(a, await linkTitles(linkHrefs(a.html))), { waitUntil: "load", timeout: 45_000 }).catch(() => {});
     await page.evaluate(async () => {
       await document.fonts.ready;
       await Promise.all(
