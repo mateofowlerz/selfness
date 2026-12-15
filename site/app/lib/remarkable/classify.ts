@@ -64,3 +64,32 @@ export async function classify(doc: { title: string; byline?: string; source?: s
   }
   return null;
 }
+
+export async function titleFromText(text: string, hint?: string) {
+  const key = process.env.OPENROUTER_API_KEY;
+  if (!key || !text.trim()) return null;
+  const prompt = `Here is the start of a document${hint ? ` (its file name is "${hint}")` : ""}. What is its title? Use the title exactly as the document gives it; if it has none, write a short descriptive one (under 12 words).\n\n"""\n${text.slice(0, 4000)}\n"""\n\nReply with JSON only: {"title": "<title>"}`;
+  try {
+    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: process.env.CLASSIFIER_MODEL ?? "deepseek/deepseek-v4.1-flash",
+        messages: [{ role: "user", content: prompt }],
+        response_format: { type: "json_object" },
+        max_tokens: 200,
+        temperature: 0,
+        reasoning: { enabled: false },
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const json = await res.json();
+    const content = String(json?.choices?.[0]?.message?.content ?? "");
+    const title = String(JSON.parse(content.match(/\{[\s\S]*\}/)?.[0] ?? "{}").title ?? "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return title && title.length < 200 ? title : null;
+  } catch {
+    return null;
+  }
+}

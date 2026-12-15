@@ -59,7 +59,7 @@ export async function POST(request: Request) {
           : `⚠️ Not marked read on ${mark.site} (${mark.status})`
         : undefined;
     const message = [
-      `✓ ${result.title}${"folder" in result && result.folder ? ` → ${result.folder}` : ""}`,
+      `✓ ${result.title}${"readTime" in result && result.readTime ? ` (${result.readTime})` : ""}${"folder" in result && result.folder ? ` → ${result.folder}` : ""}`,
       mark?.status === "marked" ? `Marked read on ${mark.site}` : warning,
     ]
       .filter(Boolean)

@@ -1,4 +1,5 @@
 import { GenerationError, remarkable } from "rmapi-js";
+import { READ_TIME_SUFFIX } from "./text";
 
 const FOLDER = process.env.REMARKABLE_FOLDER ?? "Reading";
 
@@ -27,7 +28,10 @@ export async function findExisting(name: string) {
   const items = await api.listItems(true);
   const wanted = visibleNameOf(name).toLowerCase();
   const doc = items.find(
-    (i) => i.type === "DocumentType" && i.parent !== "trash" && i.visibleName.toLowerCase() === wanted,
+    (i) =>
+      i.type === "DocumentType" &&
+      i.parent !== "trash" &&
+      i.visibleName.replace(READ_TIME_SUFFIX, "").toLowerCase() === wanted,
   );
   if (!doc) return null;
   const folder = items.find((i) => i.id === doc.parent)?.visibleName;

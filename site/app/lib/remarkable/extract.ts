@@ -223,9 +223,24 @@ function arxivId(url: URL) {
   return url.pathname.match(/\/(?:abs|pdf|html)\/([^/?#]+?)(?:\.pdf)?\/?$/)?.[1] ?? null;
 }
 
+async function arxivMeta(id: string) {
+  try {
+    const res = await get(`https://export.arxiv.org/api/query?id_list=${encodeURIComponent(id)}`);
+    const xml = await res.text();
+    const entry = xml.split("<entry>")[1] ?? "";
+    const clean = (s?: string) => s?.replace(/\s+/g, " ").trim() || undefined;
+    const title = clean(entry.match(/<title>([\s\S]*?)<\/title>/)?.[1]);
+    const authors = [...entry.matchAll(/<name>([\s\S]*?)<\/name>/g)].map((m) => clean(m[1])).filter(Boolean);
+    return { title, byline: authors.length ? authors.join(", ") : undefined };
+  } catch {
+    return {};
+  }
+}
+
 async function arxivPdf(id: string, title?: string, byline?: string): Promise<RawPdf> {
   const res = await get(`https://arxiv.org/pdf/${id}`);
   if (!res.ok) throw new Error(`arXiv PDF ${res.status}`);
+  if (!title) ({ title, byline = byline } = await arxivMeta(id));
   return {
     kind: "pdf",
     title: title ?? `arXiv ${id}`,
