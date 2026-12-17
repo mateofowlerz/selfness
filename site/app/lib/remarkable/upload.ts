@@ -54,7 +54,10 @@ export async function findExisting(name: string) {
     (i) =>
       i.type === "DocumentType" &&
       i.parent !== "trash" &&
-      i.visibleName.replace(READ_TIME_SUFFIX, "").replace(/^\d+ · /, "").toLowerCase() === wanted,
+      i.visibleName
+        .replace(READ_TIME_SUFFIX, "")
+        .replace(/^\d+ · /, "")
+        .toLowerCase() === wanted,
   );
   if (!doc) return null;
   const folder = items.find((i) => i.id === doc.parent)?.visibleName;
@@ -75,6 +78,48 @@ export async function uploadPdf(
       let folder = items.find((i) => i.type === "CollectionType" && i.visibleName === folderName && !i.parent)?.id;
       if (!folder) folder = (await api.putFolder(folderName, {}, attempt > 0)).id;
       return await api.putPdf(visibleName, pdf, { parent: folder, title: meta.title, authors: meta.authors });
+    } catch (err) {
+      if (err instanceof GenerationError && attempt < 4) continue;
+      if (isAuthError(err) && attempt < 1) {
+        cached = null;
+        api = await client();
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+export async function listFolders() {
+  let api = await client();
+  const items = await api.listItems().catch(async (err) => {
+    if (!isAuthError(err)) throw err;
+    cached = null;
+    api = await client();
+    return api.listItems();
+  });
+  return items
+    .filter((i) => i.type === "CollectionType" && !i.parent)
+    .map((f) => ({
+      name: f.visibleName,
+      titles: items
+        .filter((i) => i.type === "DocumentType" && i.parent === f.id)
+        .map((i) => i.visibleName.replace(READ_TIME_SUFFIX, "").replace(/^\d+[a-z]? · /, "")),
+    }));
+}
+
+export async function moveToFolder(id: string, folderName: string) {
+  let api = await client();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const items = await api.listItems(true);
+      const doc = items.find((i) => i.id === id && i.type === "DocumentType");
+      if (!doc) throw new Error("document not found");
+      let folder = items.find((i) => i.type === "CollectionType" && i.visibleName === folderName && !i.parent)?.id;
+      const created = !folder;
+      if (!folder) folder = (await api.putFolder(folderName, {}, true)).id;
+      await api.move(doc, folder, true);
+      return { name: doc.visibleName, folder: folderName, created };
     } catch (err) {
       if (err instanceof GenerationError && attempt < 4) continue;
       if (isAuthError(err) && attempt < 1) {

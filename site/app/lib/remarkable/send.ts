@@ -1,9 +1,9 @@
-import { classify, titleFromText } from "./classify";
+import { classify, folderOptions, titleFromText } from "./classify";
 import { extract } from "./extract";
 import { type MarkResult, markRead } from "./mark";
 import { renderPdf } from "./render";
 import { countWords, looksLikeId, pdfText, readTime } from "./text";
-import { findExisting, uploadPdf, visibleNameOf } from "./upload";
+import { findExisting, listFolders, uploadPdf, visibleNameOf } from "./upload";
 import { hasNoteMargin, widenPdf } from "./widen";
 
 export async function sendToRemarkable(url: string, { raw = false, dryRun = false, force = false } = {}) {
@@ -34,15 +34,19 @@ export async function sendToRemarkable(url: string, { raw = false, dryRun = fals
   const authors = doc.byline ? doc.byline.split(", ") : undefined;
   let markedRead: MarkResult | undefined;
   let folder: string | null = null;
+  let ask: { id: string; proposed: string | null; folders: string[] } | null = null;
   if (!dryRun) {
-    const text = plain;
-    folder = await classify({
-      title: doc.title,
-      byline: doc.byline,
-      source: doc.kind === "html" ? doc.source : doc.url,
-      text,
-    });
-    await uploadPdf(minutes ? `${visibleNameOf(doc.title).slice(0, 105).trim()} · ${minutes}` : doc.title, pdf, { title: doc.title, authors }, folder ?? undefined);
+    const folders = await listFolders().catch(() => []);
+    const options = folderOptions(folders);
+    const picked = await classify(
+      { title: doc.title, byline: doc.byline, source: doc.kind === "html" ? doc.source : doc.url, text: plain },
+      options,
+    );
+    folder = picked?.folder ?? null;
+    const name = minutes ? `${visibleNameOf(doc.title).slice(0, 105).trim()} · ${minutes}` : doc.title;
+    const uploaded = await uploadPdf(name, pdf, { title: doc.title, authors }, folder ?? undefined);
+    if (picked && picked.folder === null)
+      ask = { id: uploaded.id, proposed: picked.proposed, folders: options.map((o) => o.folder) };
     markedRead = await markRead(doc);
   }
   return {
@@ -51,6 +55,7 @@ export async function sendToRemarkable(url: string, { raw = false, dryRun = fals
     kind: doc.kind,
     duplicate: null,
     folder,
+    ask,
     bytes: pdf.byteLength,
     readTime: minutes,
     pdf,

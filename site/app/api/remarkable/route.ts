@@ -1,20 +1,8 @@
-import { timingSafeEqual } from "node:crypto";
+import { authorized } from "@/app/lib/remarkable/auth";
 import { sendToRemarkable } from "@/app/lib/remarkable/send";
 
 export const runtime = "nodejs";
 export const maxDuration = 120;
-
-function authorized(request: Request) {
-  const secret = process.env.REMARKABLE_SEND_TOKEN;
-  if (!secret) return false;
-  const given =
-    request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ??
-    new URL(request.url).searchParams.get("token") ??
-    "";
-  const a = Buffer.from(given);
-  const b = Buffer.from(secret);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
 
 function findUrl(text: string) {
   return text.match(/https?:\/\/[^\s<>"']+/)?.[0] ?? null;
@@ -59,7 +47,10 @@ export async function POST(request: Request) {
           : `⚠️ Not marked read on ${mark.site} (${mark.status})`
         : undefined;
     const message = [
-      `✓ ${result.title}${"readTime" in result && result.readTime ? ` (${result.readTime})` : ""}${"folder" in result && result.folder ? ` → ${result.folder}` : ""}`,
+      `✓ ${result.title}${"readTime" in result && result.readTime ? ` (${result.readTime})` : ""} → ${"folder" in result && result.folder ? result.folder : "Reading"}`,
+      "ask" in result && result.ask
+        ? `No folder fits${result.ask.proposed ? `; proposed new folder: ${result.ask.proposed}` : ""}. It's in Reading for now.`
+        : undefined,
       mark?.status === "marked" ? `Marked read on ${mark.site}` : warning,
     ]
       .filter(Boolean)
@@ -72,6 +63,7 @@ export async function POST(request: Request) {
       bytes: result.bytes,
       markedRead: mark?.status,
       folder: "folder" in result ? result.folder : null,
+      ask: "ask" in result ? result.ask : null,
       warning,
       message,
     });
