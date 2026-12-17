@@ -114,7 +114,17 @@ function absolutize(document: Doc, root: Element, base: string) {
   }
   for (const el of root.querySelectorAll("script, style, noscript, iframe, button, svg.lucide, form, input"))
     el.remove();
-  void document;
+  for (let details = root.querySelector("details"); details; details = root.querySelector("details")) {
+    const section = document.createElement("div");
+    const summary = details.querySelector("summary");
+    if (summary) {
+      const heading = document.createElement("h3");
+      heading.innerHTML = summary.innerHTML.replace(/<\/?(p|div)\b[^>]*>/gi, " ").trim();
+      summary.replaceWith(heading);
+    }
+    section.innerHTML = details.innerHTML;
+    details.replaceWith(section);
+  }
 }
 
 function lessWrongId(url: URL) {
