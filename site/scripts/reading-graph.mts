@@ -8,7 +8,14 @@ import { join } from "node:path";
 import { remarkable } from "rmapi-js";
 import { type Block, boxOf, isCite, parseBboxHtml, visibleItems } from "../app/lib/remarkable/detect";
 import { extract } from "../app/lib/remarkable/extract";
-import { type ArticleLink, articleLinks, canonicalId, linksUnder, linkTitles } from "../app/lib/remarkable/links";
+import {
+  type ArticleLink,
+  articleLinks,
+  canonicalId,
+  fallbackTitle,
+  linksUnder,
+  linkTitles,
+} from "../app/lib/remarkable/links";
 
 const HOME = process.env.HOME as string;
 const CFG = join(HOME, ".config/rmsend");
@@ -23,7 +30,12 @@ const log = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 
 type Pink = { page: number; text: string; hrefs: string[] };
 type DocCache = { hash: string; source: string | null; pinks: Pink[] };
 type SourceCache = { at: number; title: string; links: ArticleLink[] };
-type Cache = { docs: Record<string, DocCache>; sources: Record<string, SourceCache>; titles: Record<string, string> };
+type Cache = {
+  docs: Record<string, DocCache>;
+  sources: Record<string, SourceCache>;
+  titles: Record<string, string>;
+  misses?: Record<string, number>;
+};
 
 const cache: Cache = existsSync(CACHE)
   ? JSON.parse(readFileSync(CACHE, "utf8"))
@@ -151,12 +163,19 @@ const allHrefs = [
     }),
   ),
 ];
-const missing = allHrefs.filter((h) => !cache.titles[h]);
+cache.misses ??= {};
+const DAY = 24 * 60 * 60_000;
+const missing = allHrefs.filter((h) => !cache.titles[h] && Date.now() - (cache.misses?.[h] ?? 0) > DAY);
 if (missing.length) {
   log(`looking up titles for ${missing.length} links`);
-  for (let i = 0; i < missing.length; i += 150) {
-    const t = await linkTitles(missing.slice(i, i + 150), 60_000);
-    for (const [k, v] of t) cache.titles[k] = v;
+  for (let i = 0; i < missing.length; i += 60) {
+    const batch = missing.slice(i, i + 60);
+    const t = await linkTitles(batch, 90_000, { fallback: false });
+    for (const h of batch) {
+      const v = t.get(new URL(h).href);
+      if (v) cache.titles[h] = v;
+      else cache.misses[h] = Date.now();
+    }
     saveCache();
   }
 }
@@ -170,7 +189,25 @@ const clean = (s: string) =>
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 150);
-const titleOf = (href: string) => (cache.titles[href] ?? href).replace(/ \([^)]*\)$/, "");
+const titleOf = (href: string) => {
+  let t = cache.titles[href];
+  if (!t) {
+    try {
+      t = fallbackTitle(new URL(href));
+    } catch {
+      t = href;
+    }
+  }
+  return t.replace(/ \([^)]*\)$/, "");
+};
+const isHomepage = (href: string) => {
+  try {
+    return new URL(href).pathname.replace(/\/+$/, "") === "";
+  } catch {
+    return true;
+  }
+};
+const sameTitle = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
 
 type Node = { key: string; name: string; doc?: (typeof docs)[number]; url?: string };
 const nodes = new Map<string, Node>();
@@ -188,12 +225,16 @@ for (const d of docs) {
   const srcTitle = src ? cache.sources[src]?.title : "";
   nodes.set(key, { key, name: nameFor(srcTitle || d.visibleName, key), doc: d, url: src ?? undefined });
 }
+const byTitle = new Map<string, Node>();
+for (const n of nodes.values()) byTitle.set(sameTitle(n.name), n);
 const nodeForHref = (href: string) => {
   const key = canonicalId(href);
-  let n = nodes.get(key);
+  let n = nodes.get(key) ?? byTitle.get(sameTitle(clean(titleOf(href))));
+  if (n && !nodes.has(key)) nodes.set(key, n);
   if (!n) {
     n = { key, name: nameFor(titleOf(href), key), url: href };
     nodes.set(key, n);
+    if (cache.titles[href]) byTitle.set(sameTitle(clean(titleOf(href))), n);
   }
   return n;
 };
@@ -208,6 +249,7 @@ for (const d of docs) {
   if (!c || !from) continue;
   const seen = new Set<string>();
   for (const l of c.source ? (cache.sources[c.source]?.links ?? []) : []) {
+    if (isHomepage(l.href)) continue;
     const to = nodeForHref(l.href);
     if (to === from || seen.has(to.key)) continue;
     seen.add(to.key);
@@ -223,7 +265,8 @@ for (const d of docs) {
 const inbound = new Map<string, Set<string>>();
 for (const e of cites) inbound.set(e.to.key, (inbound.get(e.to.key) ?? new Set()).add(e.from.key));
 const pulledTo = new Set(pulled.map((e) => e.to.key));
-const wanted = [...nodes.values()].filter(
+const unique = [...new Set(nodes.values())];
+const wanted = unique.filter(
   (n) => n.doc || pulledTo.has(n.key) || (inbound.get(n.key)?.size ?? 0) >= 2,
 );
 mkdirSync(VAULT, { recursive: true });
@@ -279,7 +322,7 @@ for (const n of wanted) {
   written.push(`${n.name}.md`);
 }
 
-const suggestions = [...nodes.values()]
+const suggestions = unique
   .filter((n) => !n.doc && (inbound.get(n.key)?.size ?? 0) >= 2)
   .sort((a, b) => (inbound.get(b.key)?.size ?? 0) - (inbound.get(a.key)?.size ?? 0))
   .slice(0, 60);
@@ -304,6 +347,6 @@ for (const f of previous.filter((f) => !written.includes(f))) {
 }
 writeFileSync(INDEX, JSON.stringify(written));
 log(
-  `graph: ${docs.length} readings (${changed} re-read), ${nodes.size} works, ${cites.length} citations, ${pulled.length} pulled; ${written.length} notes in ${VAULT}`,
+  `graph: ${docs.length} readings (${changed} re-read), ${unique.length} works, ${cites.length} citations, ${pulled.length} pulled; ${written.length} notes in ${VAULT}`,
 );
 process.exit(0);

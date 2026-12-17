@@ -153,7 +153,7 @@ async function pdfTitle(url: string) {
   }
 }
 
-function fallbackTitle(u: URL) {
+export function fallbackTitle(u: URL) {
   const host = hostOf(u);
   const parts = u.pathname.split("/").filter(Boolean);
   if (/wikipedia\.org$/.test(host) && parts[0] === "wiki" && parts[1])
@@ -168,7 +168,7 @@ function fallbackTitle(u: URL) {
   return words && /[a-z]{3}/i.test(words) && !/^\d+$/.test(words) ? `${words} (${host})` : host;
 }
 
-export async function linkTitles(hrefs: string[], budgetMs = 20_000) {
+export async function linkTitles(hrefs: string[], budgetMs = 20_000, { fallback = true } = {}) {
   const urls = [...new Set(hrefs)].flatMap((h) => {
     try {
       return [new URL(h)];
@@ -204,7 +204,7 @@ export async function linkTitles(hrefs: string[], budgetMs = 20_000) {
     );
   };
   await withTimeout(work(), budgetMs, undefined);
-  for (const u of urls) if (!titles.has(u.href)) titles.set(u.href, fallbackTitle(u));
+  if (fallback) for (const u of urls) if (!titles.has(u.href)) titles.set(u.href, fallbackTitle(u));
   for (const [k, v] of titles) titles.set(k, v.length > 110 ? `${v.slice(0, 108)}…` : v);
   return titles;
 }
