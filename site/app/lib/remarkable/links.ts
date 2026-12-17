@@ -208,3 +208,62 @@ export async function linkTitles(hrefs: string[], budgetMs = 20_000) {
   for (const [k, v] of titles) titles.set(k, v.length > 110 ? `${v.slice(0, 108)}…` : v);
   return titles;
 }
+
+export type ArticleLink = { href: string; text: string; context: string };
+
+export async function articleLinks(html: string): Promise<ArticleLink[]> {
+  const { parseHTML } = await import("linkedom");
+  const { document } = parseHTML(`<!doctype html><html><body><main>${html}</main></body></html>`);
+  const out: ArticleLink[] = [];
+  for (const a of document.querySelectorAll("main a[href]")) {
+    const href = a.getAttribute("href") ?? "";
+    if (!/^https?:\/\//.test(href) || a.closest(".sidenote-ref")) continue;
+    const text = (a.textContent ?? "").replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    const block = a.closest("p, li, blockquote, td, h1, h2, h3, h4, h5, h6, .sidenote");
+    out.push({ href, text, context: (block?.textContent ?? text).replace(/\s+/g, " ").trim().slice(0, 400) });
+  }
+  return out;
+}
+
+const norm = (s: string) =>
+  s
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N} ]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+export function linksUnder(highlight: string, links: ArticleLink[]) {
+  const want = norm(highlight);
+  if (want.length < 2) return [];
+  const exact = links.filter((l) => {
+    const t = norm(l.text);
+    return t.length > 2 && (want.includes(t) || t.includes(want));
+  });
+  if (exact.length)
+    return exact.filter(
+      (l) => !exact.some((o) => o !== l && o.href !== l.href && norm(o.text).length > norm(l.text).length && norm(o.text).includes(norm(l.text))),
+    );
+  const words = want.split(" ").filter((w) => w.length > 3);
+  return links.filter((l) => {
+    const t = norm(l.text);
+    return words.length > 0 && words.filter((w) => t.includes(w)).length >= Math.max(2, Math.ceil(words.length * 0.6));
+  });
+}
+
+export function canonicalId(href: string) {
+  let u: URL;
+  try {
+    u = new URL(href);
+  } catch {
+    return href;
+  }
+  const lw = u.pathname.match(/^\/(?:posts|s\/[A-Za-z0-9]+\/p)\/([A-Za-z0-9]{17})/)?.[1];
+  if (lw && /(^|\.)(lesswrong\.com|alignmentforum\.org|greaterwrong\.com)$/.test(u.hostname)) return `lw:${lw}`;
+  const ax = /(^|\.)arxiv\.org$/.test(u.hostname)
+    ? u.pathname.match(/\/(?:abs|pdf|html)\/(\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?\/\d{7})/i)?.[1]
+    : null;
+  if (ax) return `arxiv:${ax}`;
+  if (u.hostname === "doi.org" || u.hostname === "dx.doi.org") return `doi:${u.pathname.slice(1).toLowerCase()}`;
+  return `${u.hostname.replace(/^www\./, "")}${u.pathname.replace(/\/$/, "")}`.toLowerCase();
+}

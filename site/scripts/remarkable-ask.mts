@@ -713,6 +713,49 @@ async function citeBaseline() {
 }
 
 const citing = new Set<string>();
+async function sendUrl(url: string) {
+  const res = await fetch(SEND_ENDPOINT, {
+    method: "POST",
+    headers: { authorization: `Bearer ${sendToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ url }),
+    signal: AbortSignal.timeout(240_000),
+  });
+  const body = (await res.json().catch(() => ({}))) as Record<string, string | boolean>;
+  if (body.duplicate) return `Already on your tablet: ${body.title} (in ${body.folder})`;
+  if (body.ok) return `Sent to your tablet: ${body.title}${body.folder ? ` (in ${body.folder})` : ""}`;
+  throw new Error(`send failed: ${String(body.error ?? res.status).slice(0, 80)}`);
+}
+
+function sourceOf(firstPage: string) {
+  const ax = firstPage.match(/arXiv:(\d{4}\.\d{4,5})/)?.[1];
+  const url = firstPage.match(/https?:\/\/\S+(?:\n[^\s]+)?/)?.[0]?.replace(/\n/g, "");
+  return url ?? (ax ? `https://arxiv.org/abs/${ax}` : null);
+}
+
+async function linksUnderHighlight(source: string, highlight: string) {
+  try {
+    const res = await fetch(`${SEND_ENDPOINT}/links`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${sendToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ url: source, highlight }),
+      signal: AbortSignal.timeout(90_000),
+    });
+    const body = (await res.json()) as { matches?: { href: string; text: string }[] };
+    const seen = new Set<string>();
+    return (body.matches ?? [])
+      .map((m) => m.href)
+      .filter((h) => {
+        const k = h.replace(/#.*$/, "");
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+  } catch (e) {
+    log("link lookup failed", (e as Error)?.message ?? e);
+    return [];
+  }
+}
+
 async function resolveCite(id: string, c: Cite) {
   const doc = (await api.listItems(true)).find((i) => i.id === c.docId);
   if (!doc || doc.parent === "trash") {
@@ -726,36 +769,48 @@ async function resolveCite(id: string, c: Cite) {
   try {
     const pdfPath = join(dir, "doc.pdf");
     writeFileSync(pdfPath, await api.getPdf(doc));
-    await run("pdftotext", [pdfPath, join(dir, "full.txt")]);
-    await run("pdftotext", ["-f", String(c.pageNo), "-l", String(c.pageNo), pdfPath, join(dir, "page.txt")]);
-    const full = readFileSync(join(dir, "full.txt"), "utf8").slice(0, 300_000);
-    const pageText = readFileSync(join(dir, "page.txt"), "utf8");
-    const prompt = [
-      `A reader is reading "${doc.visibleName}" on an e-ink tablet. On page ${c.pageNo} they highlighted this in pink, which means "get me the work this cites": "${c.text}"`,
-      `FULL DOCUMENT TEXT (including footnotes and references):\n"""\n${full}\n"""`,
-      `TEXT OF PAGE ${c.pageNo}:\n"""\n${pageText}\n"""`,
-      "1. Work out exactly which work the highlight cites. It may be a citation marker like [12] or (Smith et al., 2023), a footnote number, a reference-list entry, or a title mentioned in the text. Resolve it through the document's references or footnotes.",
-      "2. Find the best link to read that work in full. Use WebSearch and check the link with WebFetch. Prefer, in order: the arxiv.org/abs page; the LessWrong / Alignment Forum post; an open full-text page or PDF (author site, OpenReview, ACL Anthology, PMC); the publisher or DOI page. Never return a search-results page.",
-      'Finish with ONLY a JSON object: {"title": "<the work\'s title>", "url": "<link>"}. If you can\'t identify or find it, return {"error": "<under 15 words why>"}.',
-    ].join("\n\n");
-    const t0 = Date.now();
-    const reply = await askClaude(dir, prompt, { image: false, timeout: 600_000 });
-    log(`claude took ${((Date.now() - t0) / 1000).toFixed(1)}s: ${JSON.stringify(reply)}`);
-    status.lastClaudeOk = Date.now();
-    if (reply.url && /^https?:\/\//.test(reply.url)) {
-      const res = await fetch(SEND_ENDPOINT, {
-        method: "POST",
-        headers: { authorization: `Bearer ${sendToken}`, "content-type": "application/json" },
-        body: JSON.stringify({ url: reply.url }),
-        signal: AbortSignal.timeout(240_000),
-      });
-      const body = (await res.json().catch(() => ({}))) as Record<string, string | boolean>;
-      if (body.duplicate) note = `Already on your tablet: ${body.title} (in ${body.folder})`;
-      else if (body.ok) note = `Sent to your tablet: ${body.title}${body.folder ? ` (in ${body.folder})` : ""}`;
-      else throw new Error(`send failed: ${String(body.error ?? res.status).slice(0, 80)}`);
+    await run("pdftotext", ["-f", "1", "-l", "1", pdfPath, join(dir, "first.txt")]);
+    const source = sourceOf(readFileSync(join(dir, "first.txt"), "utf8"));
+    const linked = source ? await linksUnderHighlight(source, c.text) : [];
+    if (linked.length) {
+      log(`  links under the highlight: ${linked.join(", ")}`);
+      const lines: string[] = [];
+      let failed = 0;
+      for (const url of linked.slice(0, 6)) {
+        try {
+          lines.push(await sendUrl(url));
+        } catch (e) {
+          failed++;
+          lines.push(`(!) Couldn't send ${url.replace(/^https?:\/\/(www\.)?/, "").slice(0, 60)}`);
+          log(`  send failed for ${url}:`, (e as Error)?.message ?? e);
+        }
+      }
+      if (failed === linked.slice(0, 6).length) throw new Error(lines[0]);
+      note = lines.join(". ");
       log(`  ${note}`);
     } else {
-      note = `(!) Couldn't find this citation: ${reply.error ?? "no link found"}`;
+      await run("pdftotext", [pdfPath, join(dir, "full.txt")]);
+      await run("pdftotext", ["-f", String(c.pageNo), "-l", String(c.pageNo), pdfPath, join(dir, "page.txt")]);
+      const full = readFileSync(join(dir, "full.txt"), "utf8").slice(0, 300_000);
+      const pageText = readFileSync(join(dir, "page.txt"), "utf8");
+      const prompt = [
+        `A reader is reading "${doc.visibleName}" on an e-ink tablet. On page ${c.pageNo} they highlighted this in pink, which means "get me the work this cites": "${c.text}"`,
+        `FULL DOCUMENT TEXT (including footnotes and references):\n"""\n${full}\n"""`,
+        `TEXT OF PAGE ${c.pageNo}:\n"""\n${pageText}\n"""`,
+        "1. Work out exactly which work the highlight cites. It may be a citation marker like [12] or (Smith et al., 2023), a footnote number, a reference-list entry, or a title mentioned in the text. Resolve it through the document's references or footnotes.",
+        "2. Find the best link to read that work in full. Use WebSearch and check the link with WebFetch. Prefer, in order: the arxiv.org/abs page; the LessWrong / Alignment Forum post; an open full-text page or PDF (author site, OpenReview, ACL Anthology, PMC); the publisher or DOI page. Never return a search-results page.",
+        'Finish with ONLY a JSON object: {"title": "<the work\'s title>", "url": "<link>"}. If you can\'t identify or find it, return {"error": "<under 15 words why>"}.',
+      ].join("\n\n");
+      const t0 = Date.now();
+      const reply = await askClaude(dir, prompt, { image: false, timeout: 600_000 });
+      log(`claude took ${((Date.now() - t0) / 1000).toFixed(1)}s: ${JSON.stringify(reply)}`);
+      status.lastClaudeOk = Date.now();
+      if (reply.url && /^https?:\/\//.test(reply.url)) {
+        note = await sendUrl(reply.url);
+        log(`  ${note}`);
+      } else {
+        note = `(!) Couldn't find this citation: ${reply.error ?? "no link found"}`;
+      }
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
