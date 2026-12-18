@@ -1,6 +1,8 @@
 import { Readability } from "@mozilla/readability";
 import katex from "katex";
 import { parseHTML } from "linkedom";
+import { Marked } from "marked";
+import markedFootnote from "marked-footnote";
 
 export type Origin =
   | { site: "lesswrong"; id: string; host: string }
@@ -47,18 +49,18 @@ const BLOCKS = "div, p, blockquote, ul, ol, li, h1, h2, h3, h4, h5, h6, figure, 
 
 function sidenotes(document: Doc, root: Element) {
   const bodies = new Map<string, Element>();
-  for (const li of root.querySelectorAll("li.footnote-item[id], ol.footnotes li[id]")) bodies.set(li.id, li);
+  for (const li of root.querySelectorAll("li.footnote-item[id], ol.footnotes li[id], section[data-footnotes] li[id]")) bodies.set(li.id, li);
   for (const div of root.querySelectorAll("div.footnote")) {
     const id = div.querySelector("a.footnote-number")?.getAttribute("id");
     const content = div.querySelector(".footnote-content");
     if (id && content) bodies.set(id, content);
   }
   let count = 0;
-  for (const a of root.querySelectorAll('sup a[href^="#fn"], a.footnote-anchor[href^="#footnote-"]')) {
+  for (const a of root.querySelectorAll('sup a[href^="#fn"], a.footnote-anchor[href^="#footnote-"], a[data-footnote-ref]')) {
     const body = bodies.get((a.getAttribute("href") ?? "").slice(1));
     if (!body) continue;
     count++;
-    for (const back of body.querySelectorAll('.footnote-back-link, a[href^="#fnref"], a.footnote-number')) back.remove();
+    for (const back of body.querySelectorAll('.footnote-back-link, a[href^="#fnref"], a.footnote-number, a[data-footnote-backref]')) back.remove();
     const label = (a.textContent ?? "").replace(/[[\]\s]/g, "") || String(count);
     const content = body.querySelector(".footnote-content") ?? body;
     const parts = [...content.childNodes].map((c) =>
@@ -83,7 +85,7 @@ function sidenotes(document: Doc, root: Element) {
     anchor.replaceWith(ref);
     ref.after(note);
   }
-  if (count) for (const el of root.querySelectorAll("ol.footnotes, ol.footnote-section, div.footnote")) el.remove();
+  if (count) for (const el of root.querySelectorAll("ol.footnotes, ol.footnote-section, div.footnote, section[data-footnotes]")) el.remove();
 }
 
 function fragment(html: string) {
@@ -349,6 +351,64 @@ async function googleDoc(id: string): Promise<Article> {
   };
 }
 
+const footnoteMarked = new Marked().use(markedFootnote());
+
+async function forethought(url: URL): Promise<Article | null> {
+  if (!/(^|\.)forethought\.org$/.test(url.hostname) || !/^\/research\/[^/]+/.test(url.pathname)) return null;
+  const res = await get(url.href);
+  if (!res.ok) return null;
+  const json = (await res.text()).match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/)?.[1];
+  type Fields = {
+    title?: string;
+    publishedAt?: string;
+    authors?: { fields?: { name?: string } }[];
+    sections?: { fields?: { body?: string } }[];
+  };
+  let article: Fields | undefined;
+  try {
+    article = JSON.parse(json ?? "")?.props?.pageProps?.article?.fields;
+  } catch {}
+  const markdown = article?.sections
+    ?.map((s) => s.fields?.body ?? "")
+    .join("\n\n")
+    .trim();
+  if (!article?.title || !markdown) return null;
+  const math: string[] = [];
+  const withMath = markdown
+    .replace(/^:::[\w-]*[ \t]*\n([\s\S]*?)\n:::[ \t]*$/gm, '<div class="image-caption">\n\n$1\n\n</div>')
+    .replace(/\$\$([\s\S]+?)\$\$/g, (all, src: string, at: number, whole: string) => {
+    const display = /(^|\n)\s*$/.test(whole.slice(0, at)) && /^\s*(\n|$)/.test(whole.slice(at + all.length));
+    math.push(tex(src.trim(), display));
+    return `MATHPH${math.length - 1}X`;
+  });
+  const html = (await footnoteMarked.parse(withMath)).replace(/MATHPH(\d+)X/g, (_, i) => math[Number(i)]);
+  const { document, root } = fragment(html);
+  for (const img of root.querySelectorAll("img")) {
+    const src = img.getAttribute("src") ?? "";
+    if (/images\.ctfassets\.net/.test(src) && !src.includes("?")) img.setAttribute("src", `${src}?w=1600`);
+    const caption = img.getAttribute("title");
+    const parent = img.parentElement;
+    const figure = document.createElement("figure");
+    figure.innerHTML = `${img.outerHTML}${caption ? `<figcaption>${caption}</figcaption>` : ""}`;
+    figure.querySelector("img")?.removeAttribute("title");
+    if (parent?.tagName === "P" && parent.textContent?.trim() === "" && parent.children.length === 1)
+      parent.replaceWith(figure);
+    else img.replaceWith(figure);
+  }
+  sidenotes(document, root);
+  absolutize(document, root, res.url);
+  const authors = (article.authors ?? []).map((a) => a.fields?.name).filter(Boolean);
+  return {
+    kind: "html",
+    title: article.title,
+    byline: authors.length ? authors.join(", ") : undefined,
+    date: article.publishedAt,
+    source: "forethought.org",
+    url: res.url,
+    html: root.innerHTML,
+  };
+}
+
 async function generic(url: URL): Promise<Extracted> {
   const res = await get(url.href);
   if (!res.ok) throw new Error(`Fetch failed: ${res.status}`);
@@ -389,6 +449,8 @@ export async function extract(input: string, { raw = false } = {}): Promise<Extr
   if (gdoc) return googleDoc(gdoc);
   const lw = lessWrongId(url);
   if (lw) return lessWrong(url, lw);
+  const ft = await forethought(url);
+  if (ft) return ft;
   const ax = arxivId(url);
   if (ax) return arxiv(ax, raw);
   const byId = url.hostname.endsWith("substack.com") ? url.pathname.match(/\/p-(\d+)/)?.[1] : null;
