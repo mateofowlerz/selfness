@@ -95,9 +95,8 @@ function absolutize(document: Doc, root: Element, base: string) {
   for (const el of root.querySelectorAll("img, source")) {
     const lazy = el.getAttribute("data-src") || el.getAttribute("data-lazy-src");
     if (lazy) el.setAttribute("src", lazy);
-    el.removeAttribute("srcset");
-    el.removeAttribute("loading");
-    el.removeAttribute("sizes");
+    for (const name of ["srcset", "srcSet", "loading", "sizes"]) el.removeAttribute(name);
+    for (const dim of ["width", "height"]) if (el.getAttribute(dim) === "0") el.removeAttribute(dim);
     const src = el.getAttribute("src");
     if (src) {
       try {
@@ -366,6 +365,7 @@ async function generic(url: URL): Promise<Extracted> {
     }
   }
   const { document } = parseHTML(page);
+  for (const el of document.querySelectorAll(".sr-only, .visually-hidden, .screen-reader-text")) el.remove();
   const parsed = new Readability(document as unknown as Document).parse();
   if (!parsed?.content) throw new Error("Could not extract article text");
   const { document: doc, root } = fragment(parsed.content);
