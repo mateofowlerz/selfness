@@ -108,6 +108,26 @@ export async function listFolders() {
     }));
 }
 
+export async function listDocuments() {
+  let api = await client();
+  const items = await api.listItems(true).catch(async (err) => {
+    if (!isAuthError(err)) throw err;
+    cached = null;
+    api = await client();
+    return api.listItems(true);
+  });
+  const names = new Map(items.map((i) => [i.id, i.visibleName]));
+  return items
+    .filter((i) => i.type === "DocumentType" && i.parent !== "trash")
+    .map((i) => ({
+      id: i.id,
+      name: i.visibleName,
+      title: i.visibleName.replace(READ_TIME_SUFFIX, "").replace(/^\d+[a-z]? · /, ""),
+      folder: (i.parent && names.get(i.parent)) || "your library",
+      lastModified: Number(i.lastModified ?? 0),
+    }));
+}
+
 export async function moveToFolder(id: string, folderName: string) {
   let api = await client();
   for (let attempt = 0; ; attempt++) {
