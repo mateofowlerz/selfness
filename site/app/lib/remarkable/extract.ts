@@ -375,6 +375,7 @@ async function forethought(url: URL): Promise<Article | null> {
   if (!article?.title || !markdown) return null;
   const math: string[] = [];
   const withMath = markdown
+    .replace(/\n\t/g, "\n    ")
     .replace(/^:::[\w-]*[ \t]*\n([\s\S]*?)\n:::[ \t]*$/gm, '<div class="image-caption">\n\n$1\n\n</div>')
     .replace(/\$\$([\s\S]+?)\$\$/g, (all, src: string, at: number, whole: string) => {
     const display = /(^|\n)\s*$/.test(whole.slice(0, at)) && /^\s*(\n|$)/.test(whole.slice(at + all.length));
