@@ -168,15 +168,17 @@ export default function CV() {
 
         <div className="flex flex-col gap-3">
           <p className="font-semibold">
-            In September, my timelines got shorter and I decided to leave Krea to transition full-time into AI safety.
+            In September, my timelines got shorter and I decided to start transitioning full-time into AI safety.
           </p>
           <Bullets
             items={[
               <>
-                I've been working on <span className="font-semibold">multi-agent control</span>.
+                I've been working on <span className="font-semibold">multi-agent control</span>, under the guidance of
+                Carlos Giudice (Redwood contractor) and with help from Tyler Tracy (Redwood).
               </>,
               "We do threat modelling on what happens when AI systems have hidden channels of communication.",
               "We want to scale this to other capabilities that will emerge during the intelligence explosion.",
+              "I haven't left Krea yet because of visa reasons, but I'll make the jump soon.",
             ]}
           />
         </div>
