@@ -45,7 +45,7 @@ export function folderOptions(folders: { name: string; titles: string[] }[]): Fo
       folder: f.name,
       about:
         ABOUT[f.name] ??
-        `a folder Mateo made himself; it holds: ${f.titles
+        `a folder Mateo made himself for the subject in its name; so far it holds: ${f.titles
           .slice(0, 8)
           .map((t) => `"${t}"`)
           .join(", ")}`,
@@ -167,7 +167,10 @@ export async function classify(doc: Doc, options: FolderOption[], engine = proce
   if (engine === "cascade") {
     const jev = await jevChoice(doc, options).catch(() => null);
     if (jev?.folder && jev.confidence >= CASCADE_THRESHOLD) return { folder: jev.folder, confidence: jev.confidence };
-    return classifyLlm(doc, options);
+    const llm = await classifyLlm(doc, options);
+    if (!llm?.folder && jev?.folder && jev.confidence >= JEV_THRESHOLD)
+      return { folder: jev.folder, confidence: jev.confidence };
+    return llm;
   }
   return classifyJev(doc, options);
 }
