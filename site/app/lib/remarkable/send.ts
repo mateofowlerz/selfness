@@ -1,4 +1,4 @@
-import { classify, folderOptions, titleFromText } from "./classify";
+import { classify, folderOptions, matchFolder, titleFromText } from "./classify";
 import { extract } from "./extract";
 import { type MarkResult, markRead } from "./mark";
 import { renderPdf } from "./render";
@@ -6,7 +6,20 @@ import { countWords, looksLikeId, pdfText, readTime } from "./text";
 import { findExisting, listFolders, uploadPdf, visibleNameOf } from "./upload";
 import { hasNoteMargin, widenPdf } from "./widen";
 
-export async function sendToRemarkable(url: string, { raw = false, dryRun = false, force = false } = {}) {
+type SendOptions = { raw?: boolean; dryRun?: boolean; force?: boolean; to?: string; create?: boolean };
+
+export async function sendToRemarkable(
+  url: string,
+  { raw = false, dryRun = false, force = false, to, create = false }: SendOptions = {},
+) {
+  const chosen =
+    to && !dryRun
+      ? matchFolder(
+          to,
+          (await listFolders()).map((f) => f.name),
+          create,
+        )
+      : null;
   const doc = await extract(url, { raw });
   const info = doc.kind === "pdf" ? await pdfText(doc.pdf).catch(() => null) : null;
   const plain = doc.kind === "html" ? doc.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ") : (info?.firstPages ?? "");
@@ -36,12 +49,13 @@ export async function sendToRemarkable(url: string, { raw = false, dryRun = fals
   let folder: string | null = null;
   let ask: { id: string; proposed: string | null; folders: string[] } | null = null;
   if (!dryRun) {
-    const folders = await listFolders().catch(() => []);
-    const options = folderOptions(folders);
-    const picked = await classify(
-      { title: doc.title, byline: doc.byline, source: doc.kind === "html" ? doc.source : doc.url, text: plain },
-      options,
-    );
+    const options = chosen ? [] : folderOptions(await listFolders().catch(() => []));
+    const picked = chosen
+      ? { folder: chosen }
+      : await classify(
+          { title: doc.title, byline: doc.byline, source: doc.kind === "html" ? doc.source : doc.url, text: plain },
+          options,
+        );
     folder = picked?.folder ?? null;
     const name = minutes ? `${visibleNameOf(doc.title).slice(0, 105).trim()} · ${minutes}` : doc.title;
     const uploaded = await uploadPdf(name, pdf, { title: doc.title, authors }, folder ?? undefined);

@@ -52,6 +52,26 @@ export function folderOptions(folders: { name: string; titles: string[] }[]): Fo
     }));
 }
 
+export function matchFolder(wanted: string, names: string[], create = false) {
+  const plain = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+  const q = plain(wanted);
+  const exact = names.find((n) => plain(n) === q);
+  if (exact) return exact;
+  if (create) {
+    const name = cleanName(wanted);
+    if (!name) throw new Error("that folder name is empty or too long");
+    return name;
+  }
+  const hits = q ? names.filter((n) => plain(n).includes(q)) : [];
+  if (hits.length === 1) return hits[0];
+  const list = (hits.length ? hits : names).map((n) => `  ${n}`).join("\n");
+  throw new Error(
+    hits.length
+      ? `"${wanted}" matches more than one folder:\n${list}`
+      : `no folder matches "${wanted}". Your folders:\n${list}\nTo make a new one, use --new instead of --to.`,
+  );
+}
+
 async function openrouter(prompt: string, maxTokens = 400) {
   const key = process.env.OPENROUTER_API_KEY;
   if (!key) throw new Error("OPENROUTER_API_KEY is not set");

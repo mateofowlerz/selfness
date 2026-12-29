@@ -13,7 +13,15 @@ export async function POST(request: Request) {
     return Response.json({ error: "unauthorized", message: "✗ Not sent: bad token" }, { status: 401 });
   const params = new URL(request.url).searchParams;
   const text = await request.text();
-  let body: { url?: string; text?: string; raw?: boolean; preview?: boolean; force?: boolean } = {};
+  let body: {
+    url?: string;
+    text?: string;
+    raw?: boolean;
+    preview?: boolean;
+    force?: boolean;
+    folder?: string;
+    create?: boolean;
+  } = {};
   try {
     body = JSON.parse(text);
   } catch {
@@ -26,7 +34,13 @@ export async function POST(request: Request) {
   const preview = Boolean(body.preview) || params.has("preview");
   const force = Boolean(body.force) || params.has("force");
   try {
-    const result = await sendToRemarkable(url, { raw, dryRun: preview, force });
+    const result = await sendToRemarkable(url, {
+      raw,
+      dryRun: preview,
+      force,
+      to: body.folder,
+      create: Boolean(body.create),
+    });
     if (result.duplicate)
       return Response.json({
         ok: true,
